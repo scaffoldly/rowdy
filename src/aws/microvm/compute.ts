@@ -55,14 +55,13 @@ import {
   firstValueFrom,
   iif,
   lastValueFrom,
-  NEVER,
   race,
 } from 'rxjs';
-import type { AwsSandboxOptions, FileRange, SandboxMetadata, SandboxUrl } from '../../sandbox';
+import type { FileRange, SandboxMetadata, SandboxUrl } from '../../sandbox';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
 import type { SandboxEnvironment } from '../../sandbox/internal/environment';
 import { Attributes, Logger, Redact, Trace } from '../../log';
-import { ExecSchema } from '../../routes';
+import { ExecSpec } from '../../routes';
 import { ComputeSpec, MICROVM_MEMORY, SandboxCompute, SandboxError } from '../../sandbox/internal/compute';
 import { META_TAG, TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
 import { isNotFound } from '../shared';
@@ -118,14 +117,16 @@ const STARTING = new Map<string, Observable<Vm>>();
 
 @Trace
 export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
+  static readonly runtime = 'aws.microvm';
+
   static readonly env = {};
 
+  static compute(environment: SandboxEnvironment): MicrovmCompute {
+    return new MicrovmCompute(environment);
+  }
+
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.microvm' }) })
-  static async list(
-    credentials: AwsSandboxOptions['credentials'] | undefined,
-    log: Logger,
-    signal?: AbortSignal
-  ): Promise<SandboxMetadata[]> {
+  static async list({ credentials, log, signal }: SandboxEnvironment): Promise<SandboxMetadata[]> {
     // One ListTags per image, so a busy host is throttled: adaptive retries slow down until AWS lets them through.
     const microvms = new LambdaMicrovmsClient({ credentials, retryMode: 'adaptive', maxAttempts: 8 });
     const s3 = new S3Client({ credentials });
@@ -221,11 +222,9 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
     );
     return lastValueFrom(
       race(
-        signal
-          ? iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
-              switchMap(() => throwError(() => signal.reason))
-            )
-          : NEVER,
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
         listed$
       )
     );
@@ -475,9 +474,9 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
   }
 
   @Redact({
-    args: (event: ExecSchema) => [{ ...event, spec: event.spec && { ...event.spec, env: event.spec.env && '[env]' } }],
+    args: (spec: ExecSpec) => [{ ...spec, env: spec.env && '[env]' }],
   })
-  async exec(event: ExecSchema, signal: AbortSignal): Promise<Exec> {
+  async exec(spec: ExecSpec, signal: AbortSignal): Promise<Exec> {
     // An abort that came first sends no event, so nothing below would see it.
     signal.throwIfAborted();
     const controller = new AbortController();
@@ -487,7 +486,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
       switchMap(({ microvmId, endpoint, imageVersion, startedAt }) =>
         this.fetchHooks(microvmId, endpoint, EXEC_PATH, {
           method: 'POST',
-          body: JSON.stringify(event),
+          body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec, status: undefined }),
           signal: controller.signal,
         }).pipe(
           map((response) => {

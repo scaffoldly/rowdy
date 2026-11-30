@@ -1,7 +1,7 @@
 import type { Writable } from 'stream';
 import type { Exec, ExecFinished, ExecOutput, ExecOutputOptions } from '../api/types';
 import type { CdkInstrumentationOptions, CdkOptions } from '../log';
-import type { MICROVM_MEMORY } from './internal/compute';
+import type { MICROVM_MEMORY, SandboxRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
@@ -87,10 +87,10 @@ export interface MicrovmSandboxOptions extends BaseSandboxOptions, AwsSandboxOpt
 
 export type SandboxOptions = LambdaSandboxOptions | MicrovmSandboxOptions;
 
-/** A runtime of the caller's own, typed like rowdy's: `SandboxFactory<R>` takes these. */
+/** A runtime of the caller's own: `ISandboxFactory<R>` takes these, and `Sandbox` with the runtime itself. */
 export interface CustomSandboxOptions<R extends string> extends BaseSandboxOptions {
-  /** Where the sandbox runs. */
-  runtime: R;
+  /** Where the sandbox runs: its name to a factory of its own, the runtime itself to `Sandbox`. */
+  runtime: R | SandboxRuntime<R>;
   /** Milliseconds, as the runtime takes them. */
   timeout?: number;
   /** Memory in megabytes. */
@@ -106,6 +106,11 @@ export type { AwsCredentials } from '../aws/credentials';
  */
 export { RowdyInstrumentation };
 export * from './core';
+export type { ComputeSpec, RuntimeContext, RuntimeLog, SandboxCompute, SandboxRuntime } from './internal/compute';
+export type { ExecSpec } from '../routes';
+export type { ExecFinished, ExecFrame, ExecOutput, ExecOutputOptions } from '../api/types';
+/** A command's handle: `Exec.create` builds one from its frames, for a runtime's `exec`. */
+export { Exec } from '../api/types';
 
 /** Where a sandbox runs: rowdy's own runtimes. Each type below takes another as `R`, defaulting to these. */
 export type Runtime = 'aws.lambda' | 'aws.microvm';
@@ -141,8 +146,8 @@ export interface SandboxMetadata<R extends string = Runtime> {
 
 export interface SandboxListOptions<R extends string = Runtime>
   extends Pick<SandboxOptions, 'credentials' | keyof RowdyOptions> {
-  /** Only sandboxes on this runtime. Defaults to every runtime. */
-  runtime?: R;
+  /** Only sandboxes on this runtime. Defaults to every one of rowdy's. */
+  runtime?: R | SandboxRuntime<R>;
   /** Only sandboxes whose `meta` has every one of these. */
   meta?: Record<string, string>;
   /** Aborts the listing. */
@@ -169,8 +174,8 @@ export interface SandboxLookup<R extends string = Runtime>
   name: string;
   /** Refuses a sandbox whose `meta` doesn't have every one of these. */
   meta?: Record<string, string>;
-  /** Looks only on this runtime. Defaults to every runtime. */
-  runtime?: R;
+  /** Looks only on this runtime. Defaults to every one of rowdy's. */
+  runtime?: R | SandboxRuntime<R>;
 }
 
 export interface RunCommandParams {
@@ -327,8 +332,8 @@ export interface SandboxPromise<R extends string = Runtime>
   extends Promise<Sandbox<R>>,
     Omit<Sandbox<R>, keyof SandboxMetadata | typeof Symbol.asyncDispose> {}
 
-/** `O` is what `create` takes: `SandboxOptions` for rowdy's runtimes, `CustomSandboxOptions<R>` for another. */
-export interface SandboxFactory<
+/** One runtime's sandboxes. `O` is what `create` takes: `SandboxOptions` for rowdy's, `CustomSandboxOptions<R>` for another. */
+export interface ISandboxFactory<
   R extends string = Runtime,
   O = [R] extends [Runtime] ? SandboxOptions : CustomSandboxOptions<R>,
 > {
@@ -345,9 +350,23 @@ export interface SandboxFactory<
   delete(lookup: SandboxLookup<R>): Promise<SandboxMetadata<R> | undefined>;
 }
 
-export const Sandbox: SandboxFactory = {
-  create: (options) => SandboxImpl.create(options),
-  get: (lookup) => SandboxImpl.get(lookup),
-  list: (options) => SandboxImpl.list(options),
-  delete: (lookup) => SandboxImpl.delete(lookup),
+/** rowdy's runtimes by name, and a runtime of the caller's own by passing it as `runtime`: its `R` is inferred. */
+export interface ISandbox extends ISandboxFactory {
+  create(options?: SandboxOptions): SandboxPromise;
+  create<R extends string>(options: CustomSandboxOptions<R> & { runtime: SandboxRuntime<R> }): SandboxPromise<R>;
+  get(lookup: SandboxLookup): Promise<Sandbox>;
+  get<R extends string>(lookup: SandboxLookup<R> & { runtime: SandboxRuntime<R> }): Promise<Sandbox<R>>;
+  list(options?: SandboxListOptions): Promise<SandboxList>;
+  list<R extends string>(options: SandboxListOptions<R> & { runtime: SandboxRuntime<R> }): Promise<SandboxList<R>>;
+  delete(lookup: SandboxLookup): Promise<SandboxMetadata | undefined>;
+  delete<R extends string>(
+    lookup: SandboxLookup<R> & { runtime: SandboxRuntime<R> }
+  ): Promise<SandboxMetadata<R> | undefined>;
+}
+
+export const Sandbox: ISandbox = {
+  create: (options?: SandboxOptions | CustomSandboxOptions<string>) => SandboxImpl.create(options) as never,
+  get: (lookup: SandboxLookup<string>) => SandboxImpl.get(lookup) as never,
+  list: (options?: SandboxListOptions<string>) => SandboxImpl.list(options) as never,
+  delete: (lookup: SandboxLookup<string>) => SandboxImpl.delete(lookup) as never,
 };

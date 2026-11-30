@@ -9,3 +9,5 @@ export { DEFAULTS, MICROVM_MEMORY, SandboxError } from './internal/compute';
 /** rowdy's own port in a microVM. A `url()` token for it can run any command, so never hand one out. */
 export { HOOKS_PORT } from '../aws/microvm/hooks';
 export { describeError, humanize, OUT_OF_REQUESTS, type ErrorDescription } from '../aws/errors';
+/** What a frame's `stream` says: a runtime's `exec` builds its frames with these. */
+export { EXEC_STREAM } from '../proxy/frames';

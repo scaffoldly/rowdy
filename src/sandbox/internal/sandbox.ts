@@ -4,6 +4,7 @@ import type {
   DetachedRunCommandParams,
   CommandOutput,
   CommandOutputOptions,
+  CustomSandboxOptions,
   FileOptions,
   ReadFile,
   WriteFile,
@@ -75,7 +76,7 @@ import { humanize } from '../../aws/errors';
 import { LambdaCompute } from '../../aws/lambda/compute';
 import { MicrovmCompute } from '../../aws/microvm/compute';
 import { EXEC_STREAM } from '../../proxy/frames';
-import { DEFAULTS, SandboxCompute, SandboxComputeClass, SandboxError } from './compute';
+import { DEFAULTS, SandboxCompute, SandboxError, SandboxRuntime } from './compute';
 import { SandboxPromiseImpl } from './create';
 import { Credentials } from '../../aws/credentials';
 import { DeleteRoleCommand, DeleteRolePolicyCommand, IAMClient, paginateListRoles } from '@aws-sdk/client-iam';
@@ -90,19 +91,19 @@ export const computeHash = (template: string): string => {
   return [...String(hash)].map((digit) => ALPHANUMS[digit.charCodeAt(0) % ALPHANUMS.length]).join('');
 };
 
-const RUNTIMES: Record<Runtime, SandboxComputeClass> = {
+const RUNTIMES: Record<Runtime, SandboxRuntime<string>> = {
   'aws.lambda': LambdaCompute,
   'aws.microvm': MicrovmCompute,
 };
 
 @Trace
-export class SandboxImpl implements Sandbox {
-  readonly runtime: Runtime;
+export class SandboxImpl implements Sandbox<string> {
+  readonly runtime: string;
   private environment: SandboxEnvironment;
-  private compute: SandboxCompute;
+  private compute: SandboxCompute<string>;
   private credential$?: Credentials;
   // Set once `create` or `get` has found the sandbox, and again by each call that asks AWS.
-  private metadata!: SandboxMetadata;
+  private metadata!: SandboxMetadata<string>;
 
   private constructor({
     runtime,
@@ -111,7 +112,10 @@ export class SandboxImpl implements Sandbox {
     pollInterval,
     credentials,
     signal,
-  }: Pick<SandboxOptions, 'runtime' | 'logLevel' | 'loggerProvider' | 'pollInterval' | 'credentials' | 'signal'>) {
+  }: { runtime: SandboxRuntime<string> } & Pick<
+    SandboxOptions,
+    'logLevel' | 'loggerProvider' | 'pollInterval' | 'credentials' | 'signal'
+  >) {
     this.credential$ = credentials && new Credentials(credentials);
     this.environment = new SandboxEnvironment({
       signal,
@@ -121,13 +125,13 @@ export class SandboxImpl implements Sandbox {
       logLevel,
     });
 
-    this.runtime = runtime ?? 'aws.microvm';
-    this.compute = new RUNTIMES[this.runtime](this.environment);
+    this.runtime = runtime.runtime;
+    this.compute = runtime.compute(this.environment);
   }
 
-  @Trace((options?: SandboxOptions) => options)
+  @Trace((options?: SandboxOptions | CustomSandboxOptions<string>) => options)
   @Attributes({
-    args: (options?: SandboxOptions) => ({
+    args: (options?: SandboxOptions | CustomSandboxOptions<string>) => ({
       [ATTR_CONTAINER_IMAGE_NAME]: options?.image ?? DEFAULTS.image,
       // In MB and milliseconds, as create takes them.
       'rowdy.sandbox.memory': options?.memory ?? DEFAULTS.memory,
@@ -139,14 +143,18 @@ export class SandboxImpl implements Sandbox {
       'rowdy.sandbox.status': sandbox.status,
     }),
   })
-  static create(options?: SandboxOptions): SandboxPromiseImpl {
-    const runtime = options?.runtime ?? 'aws.microvm';
+  static create(options?: SandboxOptions | CustomSandboxOptions<string>): SandboxPromiseImpl {
+    // A name is one of rowdy's runtimes; a runtime of the caller's own is passed itself.
+    const runtime: SandboxRuntime<string> | undefined =
+      typeof options?.runtime === 'object' ? options.runtime : RUNTIMES[(options?.runtime ?? 'aws.microvm') as Runtime];
+    if (!runtime) throw new SandboxError(`Not one of rowdy's runtimes: ${options?.runtime}`);
     const sandbox = new SandboxImpl({
       runtime,
       logLevel: options?.logLevel,
       loggerProvider: options?.loggerProvider,
       pollInterval: options?.pollInterval,
-      credentials: options?.credentials,
+      // Only rowdy's AWS runtimes take credentials.
+      credentials: options && 'credentials' in options ? options.credentials : undefined,
       signal: options?.signal,
     });
     const { signal } = sandbox.environment;
@@ -156,17 +164,17 @@ export class SandboxImpl implements Sandbox {
         const image = options?.image ?? DEFAULTS.image;
         const timeout = options?.timeout ?? DEFAULTS.timeout;
         const memory = options?.memory ?? DEFAULTS.memory;
-        const env = { ...RUNTIMES[runtime].env, ...options?.env };
+        const env = { ...runtime.env, ...options?.env };
 
         const meta = options?.meta ?? {};
         const layersFrom = options?.layersFrom ?? [];
 
-        RUNTIMES[runtime].assert({ timeout, memory, env, meta });
+        runtime.assert?.({ timeout, memory, env, meta });
 
         // The same options reuse a function, and different ones share no env or config. No meta or layers hash as before.
         const suffix = computeHash(
           JSON.stringify({
-            runtime,
+            runtime: runtime.runtime,
             image,
             timeout,
             memory,
@@ -231,9 +239,9 @@ export class SandboxImpl implements Sandbox {
     );
   }
 
-  @Trace((lookup: SandboxLookup) => lookup)
+  @Trace((lookup: SandboxLookup<string>) => lookup)
   @Attributes({
-    args: (lookup: SandboxLookup) => ({ 'rowdy.sandbox.name': lookup.name }),
+    args: (lookup: SandboxLookup<string>) => ({ 'rowdy.sandbox.name': lookup.name }),
     result: (sandbox: SandboxImpl) => ({
       'rowdy.sandbox.runtime': sandbox.runtime,
       'rowdy.sandbox.status': sandbox.status,
@@ -248,11 +256,14 @@ export class SandboxImpl implements Sandbox {
     signal: abort,
     meta,
     runtime: only,
-  }: SandboxLookup): Promise<SandboxImpl> {
-    // A sandbox's name doesn't say its runtime, so the sandbox is whichever runtime has it.
-    const runtimes = only ? [only] : (Object.keys(RUNTIMES) as (keyof typeof RUNTIMES)[]);
+  }: SandboxLookup<string>): Promise<SandboxImpl> {
+    // A sandbox's name doesn't say its runtime, so the sandbox is whichever of rowdy's runtimes has it.
+    const runtimes: (SandboxRuntime<string> | undefined)[] =
+      only === undefined ? Object.values(RUNTIMES) : [typeof only === 'object' ? only : RUNTIMES[only as Runtime]];
+    if (runtimes.some((runtime) => !runtime)) throw new SandboxError(`Not one of rowdy's runtimes: ${only}`);
     const sandboxes = runtimes.map(
-      (runtime) => new SandboxImpl({ runtime, logLevel, loggerProvider, pollInterval, credentials, signal: abort })
+      (runtime) =>
+        new SandboxImpl({ runtime: runtime!, logLevel, loggerProvider, pollInterval, credentials, signal: abort })
     );
     type Tried = { found?: SandboxImpl; error?: unknown };
 
@@ -315,11 +326,13 @@ export class SandboxImpl implements Sandbox {
     });
   }
 
-  @Trace((options?: SandboxListOptions) => options)
+  @Trace((options?: SandboxListOptions<string>) => options)
   @Attributes({
     // Without one, every runtime.
-    args: (options?: SandboxListOptions) => ({ 'rowdy.sandbox.runtime': options?.runtime }),
-    result: ({ sandboxes }: SandboxList) => ({ 'rowdy.sandbox.count': sandboxes.length }),
+    args: (options?: SandboxListOptions<string>) => ({
+      'rowdy.sandbox.runtime': typeof options?.runtime === 'object' ? options.runtime.runtime : options?.runtime,
+    }),
+    result: ({ sandboxes }: SandboxList<string>) => ({ 'rowdy.sandbox.count': sandboxes.length }),
   })
   static async list({
     runtime,
@@ -328,9 +341,13 @@ export class SandboxImpl implements Sandbox {
     signal,
     logLevel,
     loggerProvider,
-  }: SandboxListOptions = {}): Promise<SandboxList> {
-    const { log } = new SandboxEnvironment({ loggerProvider, logLevel });
-    const runtimes = runtime ? [runtime] : (Object.keys(RUNTIMES) as (keyof typeof RUNTIMES)[]);
+  }: SandboxListOptions<string> = {}): Promise<SandboxList<string>> {
+    const environment = new SandboxEnvironment({ loggerProvider, logLevel, credentials, signal });
+    const runtimes: (SandboxRuntime<string> | undefined)[] =
+      runtime === undefined
+        ? Object.values(RUNTIMES)
+        : [typeof runtime === 'object' ? runtime : RUNTIMES[runtime as Runtime]];
+    if (runtimes.some((each) => !each)) throw new SandboxError(`Not one of rowdy's runtimes: ${runtime}`);
 
     return lastValueFrom(
       race(
@@ -339,7 +356,7 @@ export class SandboxImpl implements Sandbox {
               switchMap(() => throwError(() => signal.reason))
             )
           : NEVER,
-        merge(...runtimes.map((each) => defer(() => RUNTIMES[each].list(credentials, log, signal)))).pipe(
+        merge(...runtimes.map((each) => defer(() => each!.list(environment)))).pipe(
           mergeAll(),
           // A value that isn't a string, like an undefined one, matches no sandbox.
           filter((found) =>
@@ -350,7 +367,7 @@ export class SandboxImpl implements Sandbox {
       )
     ).then(
       // Every sandbox is on one page for now, so there's never a next.
-      (sandboxes): SandboxList => {
+      (sandboxes): SandboxList<string> => {
         const page = { sandboxes, pagination: { count: sandboxes.length, next: null } };
         return {
           ...page,
@@ -437,12 +454,7 @@ export class SandboxImpl implements Sandbox {
     const signal = params.signal ? AbortSignal.any([params.signal, this.environment.signal]) : this.environment.signal;
     const exec$ = defer(() =>
       this.compute.exec(
-        {
-          apiVersion: 'rowdy.run/v1alpha1',
-          kind: 'Exec',
-          spec: { cmd: params.cmd, args: params.args, cwd: params.cwd, env: params.env, detached: params.detached },
-          status: undefined,
-        },
+        { cmd: params.cmd, args: params.args, cwd: params.cwd, env: params.env, detached: params.detached },
         signal
       )
     );
@@ -634,9 +646,9 @@ export class SandboxImpl implements Sandbox {
 
   @Attributes({
     self: (self: SandboxImpl) => ({ 'rowdy.sandbox.name': self.name, 'rowdy.sandbox.runtime': self.runtime }),
-    result: ({ status }: SandboxMetadata) => ({ 'rowdy.sandbox.status': status }),
+    result: ({ status }: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': status }),
   })
-  async stop(): Promise<SandboxMetadata> {
+  async stop(): Promise<SandboxMetadata<string>> {
     return lastValueFrom(
       defer(() => this.compute.stop()).pipe(
         switchMap(() => this.compute.status()),
@@ -649,9 +661,9 @@ export class SandboxImpl implements Sandbox {
 
   @Attributes({
     self: (self: SandboxImpl) => ({ 'rowdy.sandbox.name': self.name, 'rowdy.sandbox.runtime': self.runtime }),
-    result: ({ status }: SandboxMetadata) => ({ 'rowdy.sandbox.status': status }),
+    result: ({ status }: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': status }),
   })
-  async suspend(): Promise<SandboxMetadata> {
+  async suspend(): Promise<SandboxMetadata<string>> {
     return lastValueFrom(
       defer(() => this.compute.suspend()).pipe(
         switchMap(() => this.compute.status()),
@@ -664,9 +676,9 @@ export class SandboxImpl implements Sandbox {
 
   @Attributes({
     self: (self: SandboxImpl) => ({ 'rowdy.sandbox.name': self.name, 'rowdy.sandbox.runtime': self.runtime }),
-    result: ({ status }: SandboxMetadata) => ({ 'rowdy.sandbox.status': status }),
+    result: ({ status }: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': status }),
   })
-  async resume(): Promise<SandboxMetadata> {
+  async resume(): Promise<SandboxMetadata<string>> {
     return lastValueFrom(
       defer(() => this.compute.resume()).pipe(
         switchMap(() => this.compute.status()),
@@ -679,9 +691,9 @@ export class SandboxImpl implements Sandbox {
 
   @Attributes({
     self: (self: SandboxImpl) => ({ 'rowdy.sandbox.name': self.name, 'rowdy.sandbox.runtime': self.runtime }),
-    result: ({ status }: SandboxMetadata) => ({ 'rowdy.sandbox.status': status }),
+    result: ({ status }: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': status }),
   })
-  async refresh(): Promise<SandboxMetadata> {
+  async refresh(): Promise<SandboxMetadata<string>> {
     return lastValueFrom(defer(() => this.compute.status()).pipe(tap((metadata) => (this.metadata = metadata)))).catch(
       (error) => {
         throw humanize(error);
@@ -694,13 +706,13 @@ export class SandboxImpl implements Sandbox {
     if (this.compute.stoppable) await this.stop();
   }
 
-  @Trace((lookup: SandboxLookup) => lookup)
+  @Trace((lookup: SandboxLookup<string>) => lookup)
   @Attributes({
-    args: (lookup: SandboxLookup) => ({ 'rowdy.sandbox.name': lookup.name }),
+    args: (lookup: SandboxLookup<string>) => ({ 'rowdy.sandbox.name': lookup.name }),
     // Undefined when there was no sandbox to delete.
-    result: (deleted?: SandboxMetadata) => ({ 'rowdy.sandbox.status': deleted?.status }),
+    result: (deleted?: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': deleted?.status }),
   })
-  static async delete(lookup: SandboxLookup): Promise<SandboxMetadata | undefined> {
+  static async delete(lookup: SandboxLookup<string>): Promise<SandboxMetadata<string> | undefined> {
     const sandbox = await SandboxImpl.get(lookup).catch((error) => {
       // Deleted already, or never made. A sandbox the lookup refuses still rejects.
       if (isNotFound(error)) return undefined;
@@ -736,9 +748,9 @@ export class SandboxImpl implements Sandbox {
 
   @Attributes({
     self: (self: SandboxImpl) => ({ 'rowdy.sandbox.name': self.name, 'rowdy.sandbox.runtime': self.runtime }),
-    result: ({ status }: SandboxMetadata) => ({ 'rowdy.sandbox.status': status }),
+    result: ({ status }: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': status }),
   })
-  async delete(): Promise<SandboxMetadata> {
+  async delete(): Promise<SandboxMetadata<string>> {
     return lastValueFrom(
       defer(() => this.compute.delete()).pipe(
         map(() => {

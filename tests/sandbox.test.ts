@@ -3,12 +3,17 @@ import { CdkInstrumentation } from '../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
   CommandFinished,
+  ComputeSpec,
   CustomSandboxOptions,
+  Exec,
+  ISandboxFactory,
   RowdyInstrumentation,
+  RuntimeContext,
   Sandbox,
-  SandboxFactory,
+  SandboxCompute,
   SandboxMetadata,
   SandboxOptions,
+  SandboxRuntime,
 } from '@scaffoldly/rowdy/sandbox';
 import { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 import { InvokeWithResponseStreamResponseEvent, LambdaClient } from '@aws-sdk/client-lambda';
@@ -24,7 +29,7 @@ import { LambdaImageService } from '../src/aws/lambda/image';
 import { SandboxEnvironment } from '../src/sandbox/internal/environment';
 import { Credentials } from '../src/aws/credentials';
 import { LambdaMicrovmsClient } from '@aws-sdk/client-lambda-microvms';
-import { Exec, ExecFinished, ExecFrame } from '../src/api/types';
+import { ExecFinished, ExecFrame } from '../src/api/types';
 import { CmdId, execOf, toAsyncIterable } from '../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import { S3Client } from '@aws-sdk/client-s3';
@@ -63,7 +68,10 @@ const _options: SandboxOptions[] = [
 ];
 
 // A runtime of the caller's own is typed by its R; rowdy's Sandbox takes only rowdy's runtimes.
-const _custom = async (local: SandboxFactory<'local.firecracker'>): Promise<void> => {
+const _custom = async (
+  local: ISandboxFactory<'local.firecracker'>,
+  firecracker: SandboxRuntime<'local.firecracker'>
+): Promise<void> => {
   const options: Parameters<typeof local.create>[0] = { runtime: 'local.firecracker', memory: 600 };
   const _o: CustomSandboxOptions<'local.firecracker'> | undefined = options;
   const sandbox = await local.create(options);
@@ -72,9 +80,16 @@ const _custom = async (local: SandboxFactory<'local.firecracker'>): Promise<void
   const _listed: 'local.firecracker' = (await local.list()).sandboxes[0]!.runtime;
   // @ts-expect-error A custom factory takes only its own runtime.
   await local.create({ runtime: 'aws.lambda' });
-  // @ts-expect-error rowdy's Sandbox runs only rowdy's runtimes.
+  // @ts-expect-error rowdy's Sandbox runs another runtime only when it's given the runtime itself.
   await Sandbox.create({ runtime: 'local.firecracker' });
-  const _rowdy: SandboxFactory = Sandbox;
+  const _passed: 'local.firecracker' = (await Sandbox.create({ runtime: firecracker, memory: 600 })).runtime;
+  const _found: 'local.firecracker' = (await Sandbox.get({ name: 'box', runtime: firecracker })).runtime;
+  const _all: 'local.firecracker' = (await Sandbox.list({ runtime: firecracker })).sandboxes[0]!.runtime;
+  const _gone: SandboxMetadata<'local.firecracker'> | undefined = await Sandbox.delete({
+    name: 'box',
+    runtime: firecracker,
+  });
+  const _rowdy: ISandboxFactory = Sandbox;
   const _default: 'aws.lambda' | 'aws.microvm' = (await Sandbox.create()).runtime;
 };
 
@@ -1342,6 +1357,94 @@ describe('sandbox', () => {
     });
   });
 
+  describe("a runtime of the caller's own", () => {
+    const local = (): SandboxRuntime<'local.firecracker'> & { contexts: RuntimeContext[] } => {
+      const contexts: RuntimeContext[] = [];
+      return {
+        runtime: 'local.firecracker',
+        contexts,
+        env: { HOME: '/root' },
+        compute: (context) => {
+          contexts.push(context);
+          let sandboxId = '';
+          const refused = async (): Promise<never> => {
+            throw new SandboxError('not here');
+          };
+          const compute: SandboxCompute<'local.firecracker'> = {
+            get sandboxId() {
+              return sandboxId;
+            },
+            stoppable: false,
+            create: async ({ name, env }: ComputeSpec) => {
+              sandboxId = `${name}:${env.HOME}`;
+              return compute;
+            },
+            attach: async (name) => {
+              if (name !== 'vm-1') return undefined;
+              sandboxId = name;
+              return compute;
+            },
+            exec: async ({ cmd }) =>
+              Exec.create(
+                'c-1',
+                (async function* () {
+                  yield { stream: EXEC_STREAM.STDOUT, payload: Buffer.from(`ran ${cmd}`) };
+                  yield { stream: EXEC_STREAM.EXIT, payload: Buffer.from('{"code":0}') };
+                })()
+              ),
+            status: async () => ({ name: sandboxId, runtime: 'local.firecracker', meta: {}, status: 'running' }),
+            delete: async () => compute,
+            output: refused,
+            stop: refused,
+            suspend: refused,
+            resume: refused,
+            writeFile: refused,
+            readFile: refused,
+            mkDir: refused,
+            url: refused,
+          };
+          return compute;
+        },
+        list: async () => [{ name: 'vm-1', runtime: 'local.firecracker', meta: {}, status: 'running' }],
+      };
+    };
+
+    it("creates on it and runs a command there, with its env and rowdy's log", async () => {
+      const runtime = local();
+
+      const sandbox = await Sandbox.create({ runtime, name: 'box' });
+      const done = await sandbox.runCommand('ls');
+
+      expect(sandbox.runtime).toBe('local.firecracker');
+      expect(sandbox.name).toMatch(/^sandbox-box-[a-z0-9]+:\/root$/);
+      expect(done.exitCode).toBe(0);
+      await expect(done.stdout()).resolves.toBe('ran ls');
+      expect(runtime.contexts[0]!.log).toBeInstanceOf(Logger);
+      expect(runtime.contexts[0]!.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it('finds, lists and deletes on it, and only on it', async () => {
+      const runtime = local();
+      const lambda = jest.spyOn(LambdaCompute, 'list');
+
+      const found = await Sandbox.get({ name: 'vm-1', runtime });
+      const listed = await Sandbox.list({ runtime });
+      const deleted = await Sandbox.delete({ name: 'vm-1', runtime });
+
+      expect(found.runtime).toBe('local.firecracker');
+      expect(listed.sandboxes.map(({ name }) => name)).toEqual(['vm-1']);
+      expect(deleted).toMatchObject({ name: 'vm-1', runtime: 'local.firecracker', status: 'deleted' });
+      expect(lambda).not.toHaveBeenCalled();
+    });
+
+    it("refuses a name that isn't one of rowdy's runtimes", async () => {
+      expect(() => Sandbox.create({ runtime: 'local.firecracker' } as never)).toThrow("Not one of rowdy's runtimes");
+      await expect(Sandbox.get({ name: 'box', runtime: 'local.firecracker' } as never)).rejects.toThrow(
+        "Not one of rowdy's runtimes"
+      );
+    });
+  });
+
   describe('a detached command', () => {
     const running = (): { frames: Subject<ExecFrame>; exec: jest.SpyInstance } => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
@@ -1369,7 +1472,7 @@ describe('sandbox', () => {
       const command = await sandbox.runCommand({ cmd: 'sleep', detached: true, stdout });
 
       expect(command.exitCode).toBeUndefined();
-      expect(exec.mock.calls[0]![0].spec).toMatchObject({ cmd: 'sleep', detached: true });
+      expect(exec.mock.calls[0]![0]).toMatchObject({ cmd: 'sleep', detached: true });
       frames.next({ stream: EXEC_STREAM.STDOUT, payload: Buffer.from('later') });
       frames.next({ stream: EXEC_STREAM.EXIT, payload: Buffer.from('{"code":0}') });
       frames.complete();
@@ -2502,7 +2605,7 @@ describe('credentials', () => {
       await expect(replayed()).resolves.toEqual(given);
     }
     expect(seen).toHaveLength(2);
-    expect(list).toHaveBeenCalledWith(credentials, expect.any(Logger), undefined);
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ credentials, log: expect.any(Logger) }));
   });
 
   it("stay undefined without them, for the AWS SDK's own chain", () => {

@@ -15,7 +15,6 @@ import {
   lastValueFrom,
   map,
   mergeMap,
-  NEVER,
   Observable,
   of,
   race,
@@ -30,18 +29,20 @@ import {
 import { ROWDY_LAYERS } from '../../api/internal/layers';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
 import type { AwsSandboxOptions, SandboxMetadata, SandboxUrl } from '../../sandbox';
-import type { ExecSchema } from '../../routes';
+import type { ExecSpec } from '../../routes';
 import { ComputeSpec, SandboxCompute, SandboxError } from '../../sandbox/internal/compute';
 import { META_TAG, TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
 import { concurrency } from '../../concurrency';
 import type { SandboxEnvironment } from '../../sandbox/internal/environment';
 import { CmdId, execOutput } from '../exec';
 import type { LambdaFunction } from './index';
-import { Attributes, Logger, Redact, Trace } from '../../log';
+import { Attributes, Redact, Trace } from '../../log';
 import { isNotFound } from '../shared';
 
 @Trace
 export class LambdaCompute implements SandboxCompute {
+  static readonly runtime = 'aws.lambda';
+
   // Only /tmp is writable on Lambda. The XDG directories are the spec's defaults under that HOME.
   static readonly env = {
     HOME: '/tmp',
@@ -66,12 +67,12 @@ export class LambdaCompute implements SandboxCompute {
     });
   }
 
+  static compute(environment: SandboxEnvironment): LambdaCompute {
+    return new LambdaCompute(environment);
+  }
+
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.lambda' }) })
-  static async list(
-    credentials: AwsSandboxOptions['credentials'] | undefined,
-    _log?: Logger,
-    signal?: AbortSignal
-  ): Promise<SandboxMetadata[]> {
+  static async list({ credentials, signal }: SandboxEnvironment): Promise<SandboxMetadata[]> {
     const lambda = new LambdaClient({ credentials });
     const listed$ = from(paginateListFunctions({ client: lambda }, {})).pipe(
       concatMap(({ Functions = [] }) => Functions),
@@ -100,11 +101,9 @@ export class LambdaCompute implements SandboxCompute {
     );
     return lastValueFrom(
       race(
-        signal
-          ? iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
-              switchMap(() => throwError(() => signal.reason))
-            )
-          : NEVER,
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
         listed$
       )
     );
@@ -216,18 +215,18 @@ export class LambdaCompute implements SandboxCompute {
   }
 
   @Redact({
-    args: (event: ExecSchema) => [{ ...event, spec: event.spec && { ...event.spec, env: event.spec.env && '[env]' } }],
+    args: (spec: ExecSpec) => [{ ...spec, env: spec.env && '[env]' }],
   })
-  async exec(event: ExecSchema, signal: AbortSignal): Promise<Exec> {
+  async exec(spec: ExecSpec, signal: AbortSignal): Promise<Exec> {
     // An abort that came first sends no event, so nothing below would see it.
     signal.throwIfAborted();
-    if (event.spec?.detached) {
+    if (spec.detached) {
       throw new SandboxError('detached is not implemented on runtime aws.lambda');
     }
     // Followed until the command exits or the signal aborts, whether or not its frames are read.
     const exec$ = connectable(
       this.lambda$.pipe(
-        switchMap((lambda) => lambda.exec(event)),
+        switchMap((lambda) => lambda.exec({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec, status: undefined })),
         takeUntil(fromEvent(signal, 'abort'))
       ),
       { connector: () => new ReplaySubject<Exec>(1), resetOnDisconnect: false }
