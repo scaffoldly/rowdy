@@ -5,9 +5,11 @@ import type { SANDBOX_MEMORY, SandboxRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
+import { createNoopLogger, type LoggerProvider } from '@opentelemetry/api-logs';
 
-// A host's stdout is its own: traces and logs go to stderr until a call gives a loggerProvider, or null.
-RowdyInstrumentation.create({ loggerProvider: 'stderr' });
+// A host's stdout and stderr are its own: nothing is logged until a call gives a logLevel or a loggerProvider.
+const SILENT: LoggerProvider = { getLogger: () => createNoopLogger() };
+RowdyInstrumentation.create({ loggerProvider: SILENT });
 
 /** Where every sandbox call sends its traces, metrics and logs, and at what level. */
 export type RowdyOptions = CdkOptions;
