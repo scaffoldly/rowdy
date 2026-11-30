@@ -1469,6 +1469,34 @@ describe('sandbox', () => {
       expect(inspect(sandbox)).not.toContain('environment');
     });
 
+    it('copies as its fields alone, by spread, Object.assign or structuredClone, created or listed', async () => {
+      const runtime = local();
+      const sandbox = await Sandbox.create({ runtime, name: 'box' });
+      const [listed] = (await Sandbox.list({ runtime })).sandboxes;
+      const fields = {
+        name: sandbox.name,
+        runtime: 'local.firecracker',
+        meta: {},
+        status: 'running',
+        startedAt: new Date('2026-11-30T00:00:00Z'),
+      };
+
+      for (const each of [sandbox, listed!]) {
+        expect({ ...each }).toEqual(fields);
+        expect(Object.assign({}, each)).toEqual(fields);
+        expect(structuredClone(each)).toEqual(fields);
+        expect(Object.keys(each).sort()).toEqual([
+          'expiresAt',
+          'meta',
+          'name',
+          'reason',
+          'runtime',
+          'startedAt',
+          'status',
+        ]);
+      }
+    });
+
     it('finds, lists and deletes on it, and only on it', async () => {
       const runtime = local();
       const lambda = jest.spyOn(LambdaCompute, 'list');

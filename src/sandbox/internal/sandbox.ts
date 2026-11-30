@@ -98,43 +98,68 @@ const RUNTIMES: Record<Runtime, SandboxRuntime<string, object>> = {
   'aws.microvm': MicrovmCompute,
 };
 
+/** What a sandbox's runtime is handed: its environment, and what its runtime gets of it. */
+type Prepared = { environment: SandboxEnvironment; context: RuntimeContext<object> };
+
 @Trace
 export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   readonly runtime: R;
   private environment: SandboxEnvironment;
-  // Its runtime, and what it hands that runtime.
-  private source: SandboxRuntime<R, object>;
-  private context: RuntimeContext<object>;
-  // Set once `create`, `get` or `list` has found the sandbox.
-  private compute!: SandboxCompute<R>;
-  // What its runtime said when last asked. A listed sandbox hasn't asked: its compute's fields are the listing's.
-  private metadata?: SandboxMetadata<R>;
+  private compute: SandboxCompute<R>;
+  // Its fields, as its runtime said when last asked, or as its listing said: its only own enumerable properties, so a
+  // spread, Object.assign or structuredClone copies them and nothing of its environment or clients.
+  name!: string;
+  meta!: Record<string, string>;
+  status!: SandboxMetadata['status'];
+  reason?: string;
+  startedAt?: Date;
+  expiresAt?: Date;
 
-  // `given` is what the caller passed, with what its runtime adds. A listed sandbox comes with its compute.
+  // A sandbox is made once its runtime has it, from its compute and what its runtime first said of it.
   private constructor(
     runtime: SandboxRuntime<R, object>,
-    given: object & Pick<SandboxOptions<R>, 'logLevel' | 'loggerProvider' | 'pollInterval' | 'signal'>,
-    compute?: SandboxCompute<R>
+    { environment }: Prepared,
+    compute: SandboxCompute<R>,
+    metadata: SandboxMetadata<string>
   ) {
+    this.runtime = runtime.runtime;
+    this.environment = environment;
+    this.compute = compute;
+    Object.defineProperties(this, { environment: { enumerable: false }, compute: { enumerable: false } });
+    this.update(metadata);
+    // Its signal stops it, where it can stop.
+    if (compute.stoppable) {
+      environment.signal.addEventListener(
+        'abort',
+        () => void compute.stop().catch((error) => environment.log.warn('Sandbox Stop Failed', { error })),
+        { once: true }
+      );
+    }
+  }
+
+  /**
+   * What a sandbox's runtime is handed, made before there's a sandbox: `given` is what the caller passed, with what the
+   * runtime adds.
+   */
+  private static prepare(
+    runtime: SandboxRuntime<string, object>,
+    given: object & Pick<SandboxOptions<string>, 'logLevel' | 'loggerProvider' | 'pollInterval' | 'signal'>
+  ): Prepared {
     const { logLevel, loggerProvider, pollInterval, signal } = given;
     const aws = Object.values<SandboxRuntime<string, object>>(RUNTIMES).includes(runtime);
     // rowdy's runtimes are AWS's: their credentials are shared and renewed halfway to expiration.
     const { credentials } = given as AwsOptions;
     const shared = aws && credentials ? new Credentials(credentials) : undefined;
-    this.environment = new SandboxEnvironment({
+    const environment = new SandboxEnvironment({
       signal,
       pollInterval,
       credentials: shared?.provider,
       loggerProvider,
       logLevel,
     });
-
-    this.runtime = runtime.runtime;
-    this.source = runtime;
-    const { log } = this.environment;
+    const { log } = environment;
     // One of rowdy's runs in its environment; another runtime gets what it adds as the caller gave it.
-    this.context = aws ? this.environment : { ...given, signal: this.environment.signal, pollInterval, log };
-    if (compute) this.compute = compute;
+    return { environment, context: aws ? environment : { ...given, signal: environment.signal, pollInterval, log } };
   }
 
   @Trace((options?: RowdyOptions) => options)
@@ -155,14 +180,14 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     options?: ByName<Runtimes, SandboxOptions<N>> | Passed<SandboxOptions<N>, N, X>
   ): SandboxPromiseImpl<N> {
     // A name is one of rowdy's runtimes; a runtime of the caller's own is passed itself.
-    const runtime =
+    const runtime: SandboxRuntime<N, object> | undefined =
       typeof options?.runtime === 'object'
         ? options.runtime
         : // A name is one of rowdy's, whose R is that name.
           (RUNTIMES[(options?.runtime ?? 'aws.microvm') as Runtime] as SandboxRuntime<N, object> | undefined);
     if (!runtime) throw new SandboxError(`Not one of rowdy's runtimes: ${options?.runtime}`);
-    const sandbox = new SandboxImpl(runtime, options ?? {});
-    const { signal } = sandbox.environment;
+    const prepared = SandboxImpl.prepare(runtime, options ?? {});
+    const { signal } = prepared.environment;
 
     const created = lastValueFrom(
       defer(() => {
@@ -207,19 +232,12 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
             switchMap(() => throwError(() => signal.reason))
           ),
           defer(() =>
-            sandbox.source.create(
+            runtime.create(
               { image, name, timeout, memory, env, meta, layersFrom, wait: options?.wait ?? true },
-              sandbox.context,
+              prepared.context,
               signal
             )
-          ).pipe(
-            tap((compute) => (sandbox.compute = compute)),
-            switchMap((compute) => compute.metadata()),
-            map((metadata) => {
-              sandbox.metadata = metadata;
-              return sandbox.stoppingOnAbort();
-            })
-          )
+          ).pipe(switchMap(async (compute) => new SandboxImpl(runtime, prepared, compute, await compute.metadata())))
         );
       }).pipe(
         // An AxiosError carries its request headers and sockets into a caller's logs.
@@ -234,7 +252,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
           )
         ),
         // A failed step leaves the others in flight until the environment aborts.
-        tap({ error: (error) => sandbox.environment.abort.abort(error) })
+        tap({ error: (error) => prepared.environment.abort.abort(error) })
       )
     );
 
@@ -264,7 +282,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       only === undefined ? Object.values(RUNTIMES) : [typeof only === 'object' ? only : RUNTIMES[only as Runtime]]
     ) as (SandboxRuntime<N, object> | undefined)[];
     if (runtimes.some((runtime) => !runtime)) throw new SandboxError(`Not one of rowdy's runtimes: ${only}`);
-    const sandboxes = runtimes.map((runtime) => new SandboxImpl(runtime!, lookup));
+    const tries = runtimes.map((runtime) => ({ runtime: runtime!, prepared: SandboxImpl.prepare(runtime!, lookup) }));
     type Tried = { found?: SandboxImpl<N>; error?: unknown };
 
     return lastValueFrom(
@@ -272,38 +290,33 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         // A name, never an ARN or a path to something else in the account.
         () => !name || /[:/]/.test(name),
         throwError(() => new SandboxError(`Not a sandbox: ${name}`)),
-        from(sandboxes).pipe(
-          mergeMap((sandbox) => {
-            const { signal } = sandbox.environment;
+        from(tries).pipe(
+          mergeMap(({ runtime, prepared }) => {
+            const { signal } = prepared.environment;
             return race(
               iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
                 switchMap(() => throwError(() => signal.reason))
               ),
-              defer(() => sandbox.source.attach(name, meta, sandbox.context, signal)).pipe(
+              defer(() => runtime.attach(name, meta, prepared.context, signal)).pipe(
                 // This runtime has none by that name.
-                filter((attached) => attached !== undefined),
-                tap((compute) => (sandbox.compute = compute)),
-                switchMap((compute) => compute.metadata()),
-                map((metadata) => {
-                  sandbox.metadata = metadata;
-                  return sandbox;
-                })
+                filter((compute) => compute !== undefined),
+                switchMap(async (compute) => new SandboxImpl(runtime, prepared, compute, await compute.metadata()))
               )
             ).pipe(
               map((found): Tried => ({ found })),
               // This runtime has no sandbox by that name.
               defaultIfEmpty({} as Tried),
               catchError((error) => {
-                sandbox.environment.log.debug('Sandbox Not Attached', { runtime: sandbox.runtime, name, error });
+                prepared.environment.log.debug('Sandbox Not Attached', { runtime: runtime.runtime, name, error });
                 return of<Tried>({ error });
               })
             );
           }),
           scan((tried, each) => [...tried, each], [] as Tried[]),
-          first((tried) => tried.some(({ found }) => found) || tried.length === sandboxes.length),
+          first((tried) => tried.some(({ found }) => found) || tried.length === tries.length),
           map((tried) => {
             const found = tried.find(({ found }) => found)?.found;
-            if (found) return found.stoppingOnAbort();
+            if (found) return found;
             // A runtime without it has no error: only another runtime's failure is worth saying.
             const errors = tried.flatMap(({ error }) => (error === undefined ? [] : [error]));
             // Anything but missing is what to say. A runtime the caller may not use denies every id, so another
@@ -358,10 +371,11 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
           : NEVER,
         merge(
           ...runtimes.map((each) => {
-            const lister = new SandboxImpl(each!, given);
-            return defer(() => lister.source.list(lister.context)).pipe(
+            const prepared = SandboxImpl.prepare(each!, given);
+            return defer(() => each!.list(prepared.context)).pipe(
               mergeAll(),
-              map((compute) => new SandboxImpl(lister.source, given, compute))
+              // A listed compute is its own first answer.
+              map((compute) => new SandboxImpl(each!, prepared, compute, compute))
             );
           })
         ).pipe(
@@ -391,30 +405,6 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         throw humanize(error);
       }
     );
-  }
-
-  get name(): string {
-    return (this.metadata ?? this.compute).name;
-  }
-
-  get meta(): Record<string, string> {
-    return (this.metadata ?? this.compute).meta;
-  }
-
-  get status(): SandboxMetadata['status'] {
-    return (this.metadata ?? this.compute).status;
-  }
-
-  get reason(): string | undefined {
-    return (this.metadata ?? this.compute).reason;
-  }
-
-  get startedAt(): Date | undefined {
-    return (this.metadata ?? this.compute).startedAt;
-  }
-
-  get expiresAt(): Date | undefined {
-    return (this.metadata ?? this.compute).expiresAt;
   }
 
   // Its fields, not its environment and clients.
@@ -679,8 +669,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     return lastValueFrom(
       defer(() => this.compute.stop()).pipe(
         switchMap(() => this.compute.metadata()),
-        tap((metadata) => (this.metadata = metadata)),
-        map(() => this)
+        map((metadata) => this.update(metadata))
       )
     ).catch((error) => {
       throw humanize(error);
@@ -695,8 +684,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     return lastValueFrom(
       defer(() => this.compute.suspend()).pipe(
         switchMap(() => this.compute.metadata()),
-        tap((metadata) => (this.metadata = metadata)),
-        map(() => this)
+        map((metadata) => this.update(metadata))
       )
     ).catch((error) => {
       throw humanize(error);
@@ -711,8 +699,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     return lastValueFrom(
       defer(() => this.compute.resume()).pipe(
         switchMap(() => this.compute.metadata()),
-        tap((metadata) => (this.metadata = metadata)),
-        map(() => this)
+        map((metadata) => this.update(metadata))
       )
     ).catch((error) => {
       throw humanize(error);
@@ -724,14 +711,11 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     result: ({ status }: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': status }),
   })
   async refresh(): Promise<this> {
-    return lastValueFrom(
-      defer(() => this.compute.metadata()).pipe(
-        tap((metadata) => (this.metadata = metadata)),
-        map(() => this)
-      )
-    ).catch((error) => {
-      throw humanize(error);
-    });
+    return lastValueFrom(defer(() => this.compute.metadata()).pipe(map((metadata) => this.update(metadata)))).catch(
+      (error) => {
+        throw humanize(error);
+      }
+    );
   }
 
   // Nothing is left running where it can't stop.
@@ -795,27 +779,16 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   async delete(): Promise<this> {
     return lastValueFrom(
       defer(() => this.compute.delete()).pipe(
-        map(() => {
-          const { name, runtime, meta } = this;
-          this.metadata = { name, runtime, meta, status: 'deleted' };
-          return this;
-        })
+        map(() => this.update({ name: this.name, runtime: this.runtime, meta: this.meta, status: 'deleted' }))
       )
     ).catch((error) => {
       throw humanize(error);
     });
   }
 
-  // Only once there's a sandbox: an abort before that has nothing to stop.
-  private stoppingOnAbort(): this {
-    if (this.compute.stoppable) {
-      this.environment.signal.addEventListener(
-        'abort',
-        () => void this.compute.stop().catch((error) => this.environment.log.warn('Sandbox Stop Failed', { error })),
-        { once: true }
-      );
-    }
-    return this;
+  /** Takes what its runtime answered as its fields. */
+  private update({ name, meta, status, reason, startedAt, expiresAt }: SandboxMetadata<string>): this {
+    return Object.assign(this, { name, meta, status, reason, startedAt, expiresAt });
   }
 
   // Ctrl+C would otherwise end this process and leave the VM running, and billing, until its timeout.
