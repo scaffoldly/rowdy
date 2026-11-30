@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { strFromU8, unzipSync } from 'fflate';
-import { lastValueFrom, Observable, of } from 'rxjs';
+import { of } from 'rxjs';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import { CdkInstrumentation, Logger } from '../../../src/log';
 import { ExecFinished } from '../../../src/api/types';
@@ -96,7 +96,8 @@ describe('aws microvm compute', () => {
   const names = (sent: Sent[]): string[] => sent.map(({ name }) => name);
   const dockerfile = (sent: Sent[]): string =>
     strFromU8(unzipSync(input(sent, 'PutObjectCommand').Body as Uint8Array).Dockerfile!);
-  const create = (compute: MicrovmCompute): Promise<MicrovmCompute> => lastValueFrom(compute.create(SPEC));
+  const create = (compute: MicrovmCompute): Promise<MicrovmCompute> =>
+    compute.create(SPEC, new AbortController().signal);
 
   describe('assert', () => {
     const valid = { timeout: 60_000, memory: 512, env: {}, meta: {} };
@@ -168,7 +169,7 @@ describe('aws microvm compute', () => {
     it("adds the spec's layers after rowdy's", async () => {
       const { compute } = setup();
 
-      await lastValueFrom(compute.create({ ...SPEC, layersFrom: ['tunneld/tunneld:latest'] }));
+      await compute.create({ ...SPEC, layersFrom: ['tunneld/tunneld:latest'] }, new AbortController().signal);
 
       expect(compute['environment'].images.pullImage).toHaveBeenCalledWith(SPEC.image, {
         layersFrom: ['ghcr.io/scaffoldly/rowdy:beta', 'tunneld/tunneld:latest'],
@@ -289,7 +290,7 @@ describe('aws microvm compute', () => {
 
     describe('without waiting', () => {
       const start = (compute: MicrovmCompute): Promise<MicrovmCompute> =>
-        lastValueFrom(compute.create({ ...SPEC, wait: false }));
+        compute.create({ ...SPEC, wait: false }, new AbortController().signal);
 
       it('resolves once the build has started, with the sandbox', async () => {
         const { compute, sent } = setup({ GetMicrovmImageVersionCommand: () => ({ state: 'IN_PROGRESS' }) });
@@ -546,7 +547,7 @@ describe('aws microvm compute', () => {
       compute['image'].withArn(IMAGE_ARN);
       const logs = jest.spyOn(CloudWatchLogsClient.prototype, 'send').mockResolvedValue({ events: [] } as never);
 
-      await lastValueFrom(compute.output(cmdId()));
+      await compute.output(cmdId());
 
       expect((logs.mock.calls[0]![0] as { input: unknown }).input).toMatchObject({
         logGroupIdentifier: 'arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda-microvms/sandbox-box',
@@ -559,9 +560,7 @@ describe('aws microvm compute', () => {
       const { compute, sent } = setup();
       compute['image'].withArn(IMAGE_ARN);
 
-      await expect(lastValueFrom(compute.output(cmdId('sandbox-other')))).rejects.toThrow(
-        'Not a command in this sandbox.'
-      );
+      await expect(compute.output(cmdId('sandbox-other'))).rejects.toThrow('Not a command in this sandbox.');
       expect(sent).toEqual([]);
     });
   });
@@ -570,7 +569,7 @@ describe('aws microvm compute', () => {
     it('connects to a sandbox', async () => {
       const { compute } = setup({ ListTagsCommand: () => ({ Tags: { 'run.rowdy.aws': 'microvm' } }) });
 
-      await lastValueFrom(compute.attach('sandbox-box'));
+      await compute.attach('sandbox-box', undefined, new AbortController().signal);
 
       expect(compute.sandboxId).toBe('sandbox-box');
     });
@@ -578,7 +577,7 @@ describe('aws microvm compute', () => {
     it("finds a sandbox by its name, at the ARN of the caller's own account and region", async () => {
       const { compute, sent } = setup({ ListTagsCommand: () => ({ Tags: { 'run.rowdy.aws': 'microvm' } }) });
 
-      await lastValueFrom(compute.attach('sandbox-box'));
+      await compute.attach('sandbox-box', undefined, new AbortController().signal);
 
       expect(input(sent, 'ListTagsCommand')).toEqual({ Resource: IMAGE_ARN });
       expect(compute['imageArn']).toBe(IMAGE_ARN);
@@ -587,21 +586,25 @@ describe('aws microvm compute', () => {
     it('refuses an image that is not one', async () => {
       const { compute } = setup({ ListTagsCommand: () => ({ Tags: {} }) });
 
-      await expect(lastValueFrom(compute.attach('sandbox-box'))).rejects.toThrow('Not a sandbox: sandbox-box');
+      await expect(compute.attach('sandbox-box', undefined, new AbortController().signal)).rejects.toThrow(
+        'Not a sandbox: sandbox-box'
+      );
     });
 
     it('connects to a sandbox whose meta has every entry asked for', async () => {
       const Tags = { 'run.rowdy.aws': 'microvm', 'run.rowdy.meta.sub': 'github:1', 'run.rowdy.meta.x': 'y' };
       const { compute } = setup({ ListTagsCommand: () => ({ Tags }) });
 
-      await expect(lastValueFrom(compute.attach('sandbox-box', { sub: 'github:1' }))).resolves.toBe(compute);
+      await expect(compute.attach('sandbox-box', { sub: 'github:1' }, new AbortController().signal)).resolves.toBe(
+        compute
+      );
     });
 
     it("refuses a sandbox whose meta doesn't match", async () => {
       const Tags = { 'run.rowdy.aws': 'microvm', 'run.rowdy.meta.sub': 'github:1' };
       const { compute } = setup({ ListTagsCommand: () => ({ Tags }) });
 
-      await expect(lastValueFrom(compute.attach('sandbox-box', { sub: 'github:2' }))).rejects.toThrow(
+      await expect(compute.attach('sandbox-box', { sub: 'github:2' }, new AbortController().signal)).rejects.toThrow(
         'Not a sandbox: sandbox-box'
       );
     });
@@ -657,17 +660,24 @@ describe('aws microvm compute', () => {
       return { ...built, fetch };
     };
 
-    const run = async (compute: MicrovmCompute): Promise<ExecFinished> =>
-      new Promise((resolve, reject) => {
-        const subscription = compute.exec(EVENT).subscribe({
-          next: (exec) =>
-            exec
-              .wait()
-              .then(resolve, reject)
-              .finally(() => subscription.unsubscribe()),
-          error: reject,
-        });
-      });
+    const run = async (compute: MicrovmCompute): Promise<ExecFinished> => {
+      const controller = new AbortController();
+      return compute
+        .exec(EVENT, controller.signal)
+        .then((exec) => exec.wait())
+        .finally(() => controller.abort());
+    };
+
+    it('starts nothing for a signal that has already aborted', async () => {
+      const { compute, fetch } = running();
+      const controller = new AbortController();
+      controller.abort(new Error('gone'));
+
+      await expect(compute.exec(EVENT, controller.signal)).rejects.toThrow('gone');
+
+      expect(fetch).not.toHaveBeenCalled();
+      expect(compute['commands'].size).toBe(0);
+    });
 
     it('brings back stdout, stderr and the exit code', async () => {
       const { compute } = running({}, [
@@ -755,7 +765,7 @@ describe('aws microvm compute', () => {
         const { compute, fetch } = answering(204);
         const content = Buffer.from([0, 255]);
 
-        await lastValueFrom(compute.writeFile('app/run.sh', content, 0o755, signal), { defaultValue: undefined });
+        await compute.writeFile('app/run.sh', content, 0o755, signal);
 
         const { url, init } = called(fetch);
         expect(url.host).toBe('vm.example');
@@ -767,12 +777,12 @@ describe('aws microvm compute', () => {
 
       it('reads a file, or null when it is not there', async () => {
         const found = answering(200, new Uint8Array([1, 2, 3]));
-        await expect(lastValueFrom(found.compute.readFile('a', {}, signal))).resolves.toEqual(Buffer.from([1, 2, 3]));
+        await expect(found.compute.readFile('a', {}, signal)).resolves.toEqual(Buffer.from([1, 2, 3]));
         expect(called(found.fetch).init.headers).not.toHaveProperty('range');
 
         jest.restoreAllMocks();
         const missing = answering(404);
-        await expect(lastValueFrom(missing.compute.readFile('a', {}, signal))).resolves.toBeNull();
+        await expect(missing.compute.readFile('a', {}, signal)).resolves.toBeNull();
       });
 
       it.each([
@@ -782,28 +792,26 @@ describe('aws microvm compute', () => {
       ])('asks for only %j, as %s', async (range, header) => {
         const { compute, fetch } = answering(206, new Uint8Array([2, 3, 4]));
 
-        await expect(lastValueFrom(compute.readFile('a', range, signal))).resolves.toEqual(Buffer.from([2, 3, 4]));
+        await expect(compute.readFile('a', range, signal)).resolves.toEqual(Buffer.from([2, 3, 4]));
         expect(called(fetch).init.headers).toMatchObject({ range: header, 'X-aws-proxy-auth': 'token' });
       });
 
       it('cuts the range itself from a runtime that sent the whole file', async () => {
         const { compute } = answering(200, new Uint8Array([0, 1, 2, 3, 4, 5]));
 
-        await expect(lastValueFrom(compute.readFile('a', { offset: 2, length: 3 }, signal))).resolves.toEqual(
-          Buffer.from([2, 3, 4])
-        );
+        await expect(compute.readFile('a', { offset: 2, length: 3 }, signal)).resolves.toEqual(Buffer.from([2, 3, 4]));
       });
 
       it('reads no bytes from past the end', async () => {
         const { compute } = answering(416);
 
-        await expect(lastValueFrom(compute.readFile('a', { offset: 10 }, signal))).resolves.toEqual(Buffer.alloc(0));
+        await expect(compute.readFile('a', { offset: 10 }, signal)).resolves.toEqual(Buffer.alloc(0));
       });
 
       it('makes a directory with POST', async () => {
         const { compute, fetch } = answering(204);
 
-        await lastValueFrom(compute.mkDir('/data/cache', signal), { defaultValue: undefined });
+        await compute.mkDir('/data/cache', signal);
 
         const { url, init } = called(fetch);
         expect(Object.fromEntries(url.searchParams)).toEqual({ path: '/data/cache' });
@@ -817,13 +825,13 @@ describe('aws microvm compute', () => {
       ])('says why %s failed', async (_, call) => {
         const { compute } = answering(500, 'EACCES: permission denied');
 
-        await expect(lastValueFrom(call(compute) as Observable<unknown>)).rejects.toThrow('EACCES: permission denied');
+        await expect(call(compute)).rejects.toThrow('EACCES: permission denied');
       });
 
       it('starts the VM like a command would', async () => {
         const { compute, sent } = answering(204);
 
-        await lastValueFrom(compute.mkDir('d', signal), { defaultValue: undefined });
+        await compute.mkDir('d', signal);
 
         expect(sent.map(({ name }) => name)).toContain('RunMicrovmCommand');
       });
@@ -832,8 +840,7 @@ describe('aws microvm compute', () => {
     describe("the hooks port's token", () => {
       const { signal } = new AbortController();
       const tokens = (sent: Sent[]): Sent[] => sent.filter(({ name }) => name === 'CreateMicrovmAuthTokenCommand');
-      const mkDir = (compute: MicrovmCompute): Promise<void> =>
-        lastValueFrom(compute.mkDir('d', signal), { defaultValue: undefined });
+      const mkDir = (compute: MicrovmCompute): Promise<void> => compute.mkDir('d', signal);
       const answering = (...statuses: number[]) => {
         const built = running();
         built.fetch.mockImplementation(async () => new Response(null, { status: statuses.shift() ?? 204 }));
@@ -910,7 +917,7 @@ describe('aws microvm compute', () => {
             CreateMicrovmAuthTokenCommand: () => ({ authToken: { 'X-aws-proxy-auth': 'sekrit-token-1' } }),
           });
 
-          const url = await lastValueFrom(compute.url(undefined, 30, signal));
+          const url = await compute.url(undefined, 30, signal);
 
           expect(url.headers['X-aws-proxy-auth']).toBe('sekrit-token-1');
           expect(lines.join('')).toContain('MicrovmCompute.url Completed');
@@ -926,7 +933,7 @@ describe('aws microvm compute', () => {
         const { compute, sent } = running();
         const before = Date.now();
 
-        const url = await lastValueFrom(compute.url(3000, 30, signal));
+        const url = await compute.url(3000, 30, signal);
 
         expect(input(sent, 'CreateMicrovmAuthTokenCommand')).toEqual({
           microvmIdentifier: 'mvm-1',
@@ -944,7 +951,7 @@ describe('aws microvm compute', () => {
       it('starts the VM like a command would', async () => {
         const { compute, sent } = running();
 
-        await lastValueFrom(compute.url(8080, 60, signal));
+        await compute.url(8080, 60, signal);
 
         expect(sent.map(({ name }) => name)).toContain('RunMicrovmCommand');
       });
@@ -952,7 +959,7 @@ describe('aws microvm compute', () => {
       it("is rowdy's own port without one", async () => {
         const { compute, sent } = running();
 
-        const url = await lastValueFrom(compute.url(undefined, 60, signal));
+        const url = await compute.url(undefined, 60, signal);
 
         expect(input(sent, 'CreateMicrovmAuthTokenCommand')).toMatchObject({ allowedPorts: [{ port: HOOKS_PORT }] });
         expect(url.headers['X-aws-proxy-port']).toBe(`${HOOKS_PORT}`);
@@ -961,16 +968,14 @@ describe('aws microvm compute', () => {
       it.each([0, 65536, 80.5])('refuses port %p, before reaching AWS', async (port) => {
         const { compute, sent } = running();
 
-        await expect(lastValueFrom(compute.url(port, 60, signal))).rejects.toThrow(
-          `Not a port this sandbox can serve: ${port}`
-        );
+        await expect(compute.url(port, 60, signal)).rejects.toThrow(`Not a port this sandbox can serve: ${port}`);
         expect(sent).toEqual([]);
       });
 
       it.each([0, 61, 1.5])('refuses a token for %p minutes, before reaching AWS', async (minutes) => {
         const { compute, sent } = running();
 
-        await expect(lastValueFrom(compute.url(8080, minutes, signal))).rejects.toThrow(
+        await expect(compute.url(8080, minutes, signal)).rejects.toThrow(
           `expiresIn is 1 to 60 minutes, not ${minutes}`
         );
         expect(sent).toEqual([]);
@@ -1061,11 +1066,11 @@ describe('aws microvm compute', () => {
     });
 
     it('needs a sandbox', async () => {
-      await expect(lastValueFrom(setup().compute.exec(EVENT))).rejects.toThrow('Sandbox has no image');
+      await expect(setup().compute.exec(EVENT, new AbortController().signal)).rejects.toThrow('Sandbox has no image');
     });
 
     describe('status', () => {
-      const status = (compute: MicrovmCompute) => lastValueFrom(compute.status());
+      const status = (compute: MicrovmCompute) => compute.status();
 
       it.each([
         [{ state: 'CREATING' }, { status: 'pending' }],
@@ -1136,7 +1141,7 @@ describe('aws microvm compute', () => {
       ])('refuses a command on an image that is %s', async (state, message) => {
         const { compute, sent } = running({ GetMicrovmImageCommand: () => ({ state }) });
 
-        await expect(lastValueFrom(compute.exec(EVENT))).rejects.toThrow(message);
+        await expect(compute.exec(EVENT, new AbortController().signal)).rejects.toThrow(message);
         expect(names(sent)).not.toContain('RunMicrovmCommand');
       });
     });
@@ -1161,7 +1166,7 @@ describe('aws microvm compute', () => {
           DeleteMicrovmImageCommand: () => ({}),
           ...handlers,
         });
-      const remove = (compute: MicrovmCompute): Promise<MicrovmCompute> => lastValueFrom(compute.delete());
+      const remove = (compute: MicrovmCompute): Promise<MicrovmCompute> => compute.delete();
       const deletes = (sent: Sent[]): string[] =>
         names(sent).filter((name) => name.startsWith('Delete') || name === 'TerminateMicrovmCommand');
 
@@ -1272,7 +1277,7 @@ describe('aws microvm compute', () => {
     });
 
     describe('suspend', () => {
-      const suspend = (compute: MicrovmCompute): Promise<MicrovmCompute> => lastValueFrom(compute.suspend());
+      const suspend = (compute: MicrovmCompute): Promise<MicrovmCompute> => compute.suspend();
       const suspended = (sent: Sent[]): unknown[] =>
         sent.filter(({ name }) => name === 'SuspendMicrovmCommand').map(({ input }) => input.microvmIdentifier);
 
@@ -1340,7 +1345,7 @@ describe('aws microvm compute', () => {
           ResumeMicrovmCommand: () => ({}),
         });
 
-        await expect(lastValueFrom(compute.resume())).resolves.toBe(compute);
+        await expect(compute.resume()).resolves.toBe(compute);
 
         expect(sent.filter(({ name }) => name === 'ResumeMicrovmCommand').map(({ input }) => input)).toEqual([
           { microvmIdentifier: 'a' },
@@ -1351,7 +1356,7 @@ describe('aws microvm compute', () => {
       it('starts a VM when it has none, as a command would', async () => {
         const { compute, sent } = running();
 
-        await lastValueFrom(compute.resume());
+        await compute.resume();
 
         expect(names(sent)).not.toContain('ResumeMicrovmCommand');
         expect(names(sent)).toContain('RunMicrovmCommand');
@@ -1363,12 +1368,12 @@ describe('aws microvm compute', () => {
           ResumeMicrovmCommand: () => Promise.reject(missing('ConflictException')),
         });
 
-        await expect(lastValueFrom(compute.resume())).resolves.toBe(compute);
+        await expect(compute.resume()).resolves.toBe(compute);
       });
     });
 
     describe('stop', () => {
-      const stop = (compute: MicrovmCompute): Promise<MicrovmCompute> => lastValueFrom(compute.stop());
+      const stop = (compute: MicrovmCompute): Promise<MicrovmCompute> => compute.stop();
       const stopped = (sent: Sent[]): unknown[] =>
         sent.filter(({ name }) => name === 'TerminateMicrovmCommand').map(({ input }) => input.microvmIdentifier);
 
@@ -1469,7 +1474,7 @@ describe('aws microvm compute', () => {
     it('keeps meta on the image as tags', async () => {
       const { compute, sent } = setup();
 
-      await lastValueFrom(compute.create({ ...SPEC, meta: { sub: 'github:1' } }));
+      await compute.create({ ...SPEC, meta: { sub: 'github:1' } }, new AbortController().signal);
 
       expect(input(sent, 'CreateMicrovmImageCommand').tags).toMatchObject({ 'run.rowdy.meta.sub': 'github:1' });
     });

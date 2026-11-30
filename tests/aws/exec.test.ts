@@ -67,11 +67,24 @@ describe('execOf', () => {
     expect(done.truncated).toBe(true);
   });
 
-  it('replays recent frames to a late subscriber, and no more', async () => {
+  it('gives its first reader every frame from the start, and a later one the last 32', async () => {
+    RETAINED.bytes = bytes;
     const frames = Array.from({ length: 100 }, (_, index) => out(`${index}`));
 
     const exec = await lastValueFrom(execOf(() => 'c', from([...frames, exit])));
-    const replayed = await lastValueFrom(exec.frames.pipe(toArray()));
+    const first = await lastValueFrom(from(exec.frames).pipe(toArray()));
+    const later = await lastValueFrom(from(exec.frames).pipe(toArray()));
+
+    expect(first).toEqual([...frames, exit]);
+    expect(later).toHaveLength(32);
+    expect(later[later.length - 1]).toEqual(exit);
+  });
+
+  it('holds no more than twice what it keeps for its first reader, then only the last 32', async () => {
+    const frames = Array.from({ length: 100 }, (_, index) => out(`${index}`));
+
+    const exec = await lastValueFrom(execOf(() => 'c', from([...frames, exit])));
+    const replayed = await lastValueFrom(from(exec.frames).pipe(toArray()));
 
     expect(replayed).toHaveLength(32);
     expect(replayed[replayed.length - 1]).toEqual(exit);

@@ -27,8 +27,8 @@ export interface Exec {
   stderr(): Promise<string>;
   /** Resolves when the command exits, whatever its exit code. */
   wait(): Promise<ExecFinished>;
-  /** Every frame so far, then each as it arrives. Completes with the command. */
-  readonly frames: Observable<ExecFrame>;
+  /** Every frame so far, then each as it arrives, ending with the command. Each iteration reads them anew. */
+  readonly frames: AsyncIterable<ExecFrame>;
   // TODO: kill
   // kill(signal?: NodeJS.Signals): Promise<void>;
 }

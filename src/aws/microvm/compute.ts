@@ -51,6 +51,12 @@ import {
   EMPTY,
   ReplaySubject,
   ignoreElements,
+  connectable,
+  firstValueFrom,
+  iif,
+  lastValueFrom,
+  NEVER,
+  race,
 } from 'rxjs';
 import type { AwsSandboxOptions, FileRange, SandboxMetadata, SandboxUrl } from '../../sandbox';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
@@ -115,11 +121,15 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
   static readonly env = {};
 
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.microvm' }) })
-  static list(credentials: AwsSandboxOptions['credentials'] | undefined, log: Logger): Observable<SandboxMetadata> {
+  static async list(
+    credentials: AwsSandboxOptions['credentials'] | undefined,
+    log: Logger,
+    signal?: AbortSignal
+  ): Promise<SandboxMetadata[]> {
     // One ListTags per image, so a busy host is throttled: adaptive retries slow down until AWS lets them through.
     const microvms = new LambdaMicrovmsClient({ credentials, retryMode: 'adaptive', maxAttempts: 8 });
     const s3 = new S3Client({ credentials });
-    return forkJoin([
+    const listed$ = forkJoin([
       from(paginateListMicrovms({ client: microvms }, {})).pipe(
         concatMap(({ items = [] }) => items),
         toArray()
@@ -203,10 +213,21 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
           )
         )
       ),
+      toArray(),
       finalize(() => {
         microvms.destroy();
         s3.destroy();
       })
+    );
+    return lastValueFrom(
+      race(
+        signal
+          ? iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+              switchMap(() => throwError(() => signal.reason))
+            )
+          : NEVER,
+        listed$
+      )
     );
   }
 
@@ -265,7 +286,10 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
   }
 
   @Redact({ args: (spec: ComputeSpec) => [{ ...spec, env: '[env]' }] })
-  create({ image, name, timeout, memory, env, meta, layersFrom, wait }: ComputeSpec): Observable<this> {
+  async create(
+    { image, name, timeout, memory, env, meta, layersFrom, wait }: ComputeSpec,
+    signal: AbortSignal
+  ): Promise<this> {
     this.image
       .withName(name)
       .withImage(image, layersFrom)
@@ -301,7 +325,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
       })
     );
 
-    return prebuilt$.pipe(
+    const created$ = prebuilt$.pipe(
       switchMap((found) => {
         if (!found) {
           return this.image.observe().pipe(
@@ -379,61 +403,87 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
         );
       })
     );
+    return lastValueFrom(
+      race(
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
+        created$
+      )
+    );
   }
 
-  attach(sandboxId: string, meta: Record<string, string> = {}): Observable<this> {
+  async attach(sandboxId: string, meta: Record<string, string> = {}, signal: AbortSignal): Promise<this | undefined> {
     if (MICROVM_ID.test(sandboxId)) {
-      return ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
-        switchMap((Bucket) => this.s3.send(new GetObjectCommand({ Bucket, Key: `${RECORDS}${sandboxId}.json` }))),
-        switchMap(({ Body }) => Body!.transformToString()),
-        map((text) => JSON.parse(text) as PrebuiltRecord),
-        // No record, or no sandbox bucket at all, is no sandbox here.
-        catchError((error) => (error?.name === 'NoSuchKey' ? EMPTY : throwError(() => error))),
-        map((record) => {
-          // A value that isn't a string, like an undefined one, matches no sandbox.
-          const matches = Object.entries(meta).every(
-            ([key, value]) => typeof value === 'string' && record.meta[key] === value
-          );
-          if (!matches) throw new SandboxError(`Not a sandbox: ${sandboxId}`);
-          this.record = record;
-          return this;
-        })
+      return lastValueFrom(
+        race(
+          iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+            switchMap(() => throwError(() => signal.reason))
+          ),
+          ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
+            switchMap((Bucket) => this.s3.send(new GetObjectCommand({ Bucket, Key: `${RECORDS}${sandboxId}.json` }))),
+            switchMap(({ Body }) => Body!.transformToString()),
+            map((text) => JSON.parse(text) as PrebuiltRecord),
+            // No record, or no sandbox bucket at all, is no sandbox here.
+            catchError((error) => (error?.name === 'NoSuchKey' ? EMPTY : throwError(() => error))),
+            map((record) => {
+              // A value that isn't a string, like an undefined one, matches no sandbox.
+              const matches = Object.entries(meta).every(
+                ([key, value]) => typeof value === 'string' && record.meta[key] === value
+              );
+              if (!matches) throw new SandboxError(`Not a sandbox: ${sandboxId}`);
+              this.record = record;
+              return this;
+            })
+          )
+        ),
+        { defaultValue: undefined }
       );
     }
     // AWS finds an image only by its ARN, which is the caller's own account and region.
-    return forkJoin({
-      Region: defer(() => this.microvms.config.region()),
-      Identity: defer(() => this.sts.send(new GetCallerIdentityCommand({}))),
-    }).pipe(
-      map(({ Region, Identity: { Account } }) => `arn:aws:lambda:${Region}:${Account}:microvm-image:${sandboxId}`),
-      switchMap((imageArn) =>
-        from(this.microvms.send(new ListTagsCommand({ Resource: imageArn }))).pipe(
-          map(({ Tags }) => ({ imageArn, Tags })),
-          catchError((error) => (isNotFound(error) ? EMPTY : throwError(() => error)))
+    return lastValueFrom(
+      race(
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
+        forkJoin({
+          Region: defer(() => this.microvms.config.region()),
+          Identity: defer(() => this.sts.send(new GetCallerIdentityCommand({}))),
+        }).pipe(
+          map(({ Region, Identity: { Account } }) => `arn:aws:lambda:${Region}:${Account}:microvm-image:${sandboxId}`),
+          switchMap((imageArn) =>
+            from(this.microvms.send(new ListTagsCommand({ Resource: imageArn }))).pipe(
+              map(({ Tags }) => ({ imageArn, Tags })),
+              catchError((error) => (isNotFound(error) ? EMPTY : throwError(() => error)))
+            )
+          ),
+          map(({ imageArn, Tags }) => {
+            // A value that isn't a string, like an undefined one, matches no sandbox.
+            const matches = Object.entries(meta).every(
+              ([key, value]) => typeof value === 'string' && Tags?.[`${META_TAG}${key}`] === value
+            );
+            if (Tags?.[COMPUTE_TAG] !== 'microvm' || !matches) {
+              throw new SandboxError(`Not a sandbox: ${sandboxId}`);
+            }
+            this.image.withArn(imageArn);
+            return this;
+          })
         )
       ),
-      map(({ imageArn, Tags }) => {
-        // A value that isn't a string, like an undefined one, matches no sandbox.
-        const matches = Object.entries(meta).every(
-          ([key, value]) => typeof value === 'string' && Tags?.[`${META_TAG}${key}`] === value
-        );
-        if (Tags?.[COMPUTE_TAG] !== 'microvm' || !matches) {
-          throw new SandboxError(`Not a sandbox: ${sandboxId}`);
-        }
-        this.image.withArn(imageArn);
-        return this;
-      })
+      { defaultValue: undefined }
     );
   }
 
   @Redact({
     args: (event: ExecSchema) => [{ ...event, spec: event.spec && { ...event.spec, env: event.spec.env && '[env]' } }],
   })
-  exec(event: ExecSchema): Observable<Exec> {
+  async exec(event: ExecSchema, signal: AbortSignal): Promise<Exec> {
+    // An abort that came first sends no event, so nothing below would see it.
+    signal.throwIfAborted();
     const controller = new AbortController();
     this.commands.add(controller);
 
-    return defer(() => this.vm()).pipe(
+    const exec$ = defer(() => this.vm()).pipe(
       switchMap(({ microvmId, endpoint, imageVersion, startedAt }) =>
         this.fetchHooks(microvmId, endpoint, EXEC_PATH, {
           method: 'POST',
@@ -466,70 +516,88 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
         controller.abort();
       })
     );
+    // Followed until the command exits or the signal aborts, whether or not its frames are read.
+    const following$ = connectable(exec$.pipe(takeUntil(fromEvent(signal, 'abort'))), {
+      connector: () => new ReplaySubject<Exec>(1),
+      resetOnDisconnect: false,
+    });
+    // Subscribed before connecting, so an abort rejects with its reason, not with the handle's end.
+    const handle = firstValueFrom(
+      race(
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
+        following$
+      )
+    );
+    following$.connect();
+    return handle;
   }
 
   // A command's output is the sandbox's, and can be anything.
   @Redact(() => '[output]')
-  output(cmdId: string, options?: ExecOutputOptions): Observable<ExecOutput> {
-    return defer(() => {
-      const { day, version, vm, exec } = CmdId.parse(cmdId, this.sandboxId);
-      // Read from the VM, which keeps each command's lines in a file: with no role, it writes no log.
-      if (this.record) {
-        if (!/^[0-9a-f-]{36}$/.test(exec)) throw new SandboxError('Not a command in this sandbox.');
-        const { cursor, stream, timeout, signal = new AbortController().signal } = options ?? {};
-        const [offset = 0, start = 0] = cursor?.split('.').map(Number) ?? [];
-        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(start) || offset < 0) {
-          throw new SandboxError('Not a cursor from this command.');
-        }
-        const path = `${EXEC_FILES.dir}/${exec}.jsonl`;
-        let at = offset;
-        // Each whole line, with where the next read starts as its `timestamp`.
-        const read$ = defer(() => this.readFile(path, { offset: at }, signal)).pipe(
-          concatMap((bytes) => {
-            const end = bytes ? bytes.lastIndexOf('\n') + 1 : 0;
-            const from = at;
-            at += end;
-            let next = from;
-            return (bytes?.subarray(0, end).toString() ?? '')
-              .split('\n')
-              .filter(Boolean)
-              .map((message) => ({ message, timestamp: (next += Buffer.byteLength(message) + 1) }));
-          })
-        );
-        const event$ =
-          timeout === undefined
-            ? read$
-            : read$.pipe(
-                repeat({ delay: EXEC_FILE_POLL.delay }),
-                takeUntil(timer(timeout)),
-                takeUntil(fromEvent(signal, 'abort'))
-              );
-        return execRead(event$, { cursor, stream }, start).pipe(
-          catchError((error) => {
-            if (error instanceof SandboxError && /stopped/.test(error.message)) {
-              throw new SandboxError('This sandbox has stopped, and its command output went with it.');
-            }
-            throw error;
-          })
-        );
-      }
-
-      return from(this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier: this.imageArn }))).pipe(
-        switchMap(({ latestActiveImageVersion: imageVersion }) =>
-          this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier: this.imageArn, imageVersion }))
-        ),
-        switchMap(({ logging }) => {
-          const [, , , region, account] = this.imageArn.split(':');
-          const logGroup = logging?.cloudWatch?.logGroup;
-          return execOutput(
-            `arn:aws:logs:${region}:${account}:log-group:${logGroup}`,
-            { logStreamNamePrefix: `${day}[${version}]${vm}`, exec },
-            options,
-            this.environment.credentials
+  async output(cmdId: string, options?: ExecOutputOptions): Promise<ExecOutput> {
+    return lastValueFrom(
+      defer(() => {
+        const { day, version, vm, exec } = CmdId.parse(cmdId, this.sandboxId);
+        // Read from the VM, which keeps each command's lines in a file: with no role, it writes no log.
+        if (this.record) {
+          if (!/^[0-9a-f-]{36}$/.test(exec)) throw new SandboxError('Not a command in this sandbox.');
+          const { cursor, stream, timeout, signal = new AbortController().signal } = options ?? {};
+          const [offset = 0, start = 0] = cursor?.split('.').map(Number) ?? [];
+          if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(start) || offset < 0) {
+            throw new SandboxError('Not a cursor from this command.');
+          }
+          const path = `${EXEC_FILES.dir}/${exec}.jsonl`;
+          let at = offset;
+          // Each whole line, with where the next read starts as its `timestamp`.
+          const read$ = defer(() => this.readFile(path, { offset: at }, signal)).pipe(
+            concatMap((bytes) => {
+              const end = bytes ? bytes.lastIndexOf('\n') + 1 : 0;
+              const from = at;
+              at += end;
+              let next = from;
+              return (bytes?.subarray(0, end).toString() ?? '')
+                .split('\n')
+                .filter(Boolean)
+                .map((message) => ({ message, timestamp: (next += Buffer.byteLength(message) + 1) }));
+            })
           );
-        })
-      );
-    });
+          const event$ =
+            timeout === undefined
+              ? read$
+              : read$.pipe(
+                  repeat({ delay: EXEC_FILE_POLL.delay }),
+                  takeUntil(timer(timeout)),
+                  takeUntil(fromEvent(signal, 'abort'))
+                );
+          return execRead(event$, { cursor, stream }, start).pipe(
+            catchError((error) => {
+              if (error instanceof SandboxError && /stopped/.test(error.message)) {
+                throw new SandboxError('This sandbox has stopped, and its command output went with it.');
+              }
+              throw error;
+            })
+          );
+        }
+
+        return from(this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier: this.imageArn }))).pipe(
+          switchMap(({ latestActiveImageVersion: imageVersion }) =>
+            this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier: this.imageArn, imageVersion }))
+          ),
+          switchMap(({ logging }) => {
+            const [, , , region, account] = this.imageArn.split(':');
+            const logGroup = logging?.cloudWatch?.logGroup;
+            return execOutput(
+              `arn:aws:logs:${region}:${account}:log-group:${logGroup}`,
+              { logStreamNamePrefix: `${day}[${version}]${vm}`, exec },
+              options,
+              this.environment.credentials
+            );
+          })
+        );
+      })
+    );
   }
 
   @Redact({
@@ -540,260 +608,284 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
       signal,
     ],
   })
-  writeFile(path: string, content: Uint8Array, mode: number | undefined, signal: AbortSignal): Observable<void> {
+  async writeFile(path: string, content: Uint8Array, mode: number | undefined, signal: AbortSignal): Promise<void> {
     const query = new URLSearchParams({ path, ...(mode === undefined ? {} : { mode: mode.toString(8) }) });
-    return defer(() => this.vm()).pipe(
-      switchMap(({ microvmId, endpoint }) =>
-        this.fetchHooks(microvmId, endpoint, `${FILES_PATH}?${query}`, { method: 'PUT', body: content, signal })
-      ),
-      switchMap(async (response) => {
-        if (response.status !== 204) throw new Error(`Writing ${path} failed: ${await response.text()}`);
-      })
+    return lastValueFrom(
+      defer(() => this.vm()).pipe(
+        switchMap(({ microvmId, endpoint }) =>
+          this.fetchHooks(microvmId, endpoint, `${FILES_PATH}?${query}`, { method: 'PUT', body: content, signal })
+        ),
+        switchMap(async (response) => {
+          if (response.status !== 204) throw new Error(`Writing ${path} failed: ${await response.text()}`);
+        })
+      )
     );
   }
 
-  readFile(path: string, { offset, length }: FileRange, signal: AbortSignal): Observable<Buffer | null> {
+  async readFile(path: string, { offset, length }: FileRange, signal: AbortSignal): Promise<Buffer | null> {
     const ranged = offset !== undefined || length !== undefined;
     const start = offset ?? 0;
     const end = length === undefined ? undefined : start + length;
-    return defer(() => this.vm()).pipe(
-      switchMap(({ microvmId, endpoint }) =>
-        this.fetchHooks(microvmId, endpoint, `${FILES_PATH}?${new URLSearchParams({ path })}`, {
-          signal,
-          headers: ranged ? { range: `bytes=${start}-${end === undefined ? '' : end - 1}` } : undefined,
+    return lastValueFrom(
+      defer(() => this.vm()).pipe(
+        switchMap(({ microvmId, endpoint }) =>
+          this.fetchHooks(microvmId, endpoint, `${FILES_PATH}?${new URLSearchParams({ path })}`, {
+            signal,
+            headers: ranged ? { range: `bytes=${start}-${end === undefined ? '' : end - 1}` } : undefined,
+          })
+        ),
+        switchMap(async (response) => {
+          if (response.status === 404) return null;
+          // From past the end.
+          if (response.status === 416) return Buffer.alloc(0);
+          if (response.status !== 200 && response.status !== 206) {
+            throw new Error(`Reading ${path} failed: ${await response.text()}`);
+          }
+          const body = Buffer.from(await response.arrayBuffer());
+          // A runtime without ranges, or one that ignored this range, sends the whole file.
+          return ranged && response.status === 200 ? body.subarray(start, end) : body;
         })
-      ),
-      switchMap(async (response) => {
-        if (response.status === 404) return null;
-        // From past the end.
-        if (response.status === 416) return Buffer.alloc(0);
-        if (response.status !== 200 && response.status !== 206) {
-          throw new Error(`Reading ${path} failed: ${await response.text()}`);
-        }
-        const body = Buffer.from(await response.arrayBuffer());
-        // A runtime without ranges, or one that ignored this range, sends the whole file.
-        return ranged && response.status === 200 ? body.subarray(start, end) : body;
-      })
+      )
     );
   }
 
-  mkDir(path: string, signal: AbortSignal): Observable<void> {
-    return defer(() => this.vm()).pipe(
-      switchMap(({ microvmId, endpoint }) =>
-        this.fetchHooks(microvmId, endpoint, `${FILES_PATH}?${new URLSearchParams({ path })}`, {
-          method: 'POST',
-          signal,
+  async mkDir(path: string, signal: AbortSignal): Promise<void> {
+    return lastValueFrom(
+      defer(() => this.vm()).pipe(
+        switchMap(({ microvmId, endpoint }) =>
+          this.fetchHooks(microvmId, endpoint, `${FILES_PATH}?${new URLSearchParams({ path })}`, {
+            method: 'POST',
+            signal,
+          })
+        ),
+        switchMap(async (response) => {
+          if (response.status !== 204) throw new Error(`Making ${path} failed: ${await response.text()}`);
         })
-      ),
-      switchMap(async (response) => {
-        if (response.status !== 204) throw new Error(`Making ${path} failed: ${await response.text()}`);
-      })
+      )
     );
   }
 
   // A token for the port, the hooks port's runs any command as root.
   @Redact((url: SandboxUrl) => ({ ...url, headers: '[redacted]' }))
-  url(port: number = HOOKS_PORT, minutes: number, signal: AbortSignal): Observable<SandboxUrl> {
+  async url(port: number = HOOKS_PORT, minutes: number, signal: AbortSignal): Promise<SandboxUrl> {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return throwError(() => new SandboxError(`Not a port this sandbox can serve: ${port}`));
+      return lastValueFrom(throwError(() => new SandboxError(`Not a port this sandbox can serve: ${port}`)));
     }
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) {
-      return throwError(() => new SandboxError(`expiresIn is 1 to 60 minutes, not ${minutes}`));
+      return lastValueFrom(throwError(() => new SandboxError(`expiresIn is 1 to 60 minutes, not ${minutes}`)));
     }
-    return defer(() => this.vm()).pipe(
-      switchMap(({ microvmId, endpoint }) =>
-        defer(() =>
-          this.microvms.send(
-            new CreateMicrovmAuthTokenCommand({
-              microvmIdentifier: microvmId,
-              expirationInMinutes: minutes,
-              allowedPorts: [{ port }],
-            }),
-            { abortSignal: signal }
+    return lastValueFrom(
+      defer(() => this.vm()).pipe(
+        switchMap(({ microvmId, endpoint }) =>
+          defer(() =>
+            this.microvms.send(
+              new CreateMicrovmAuthTokenCommand({
+                microvmIdentifier: microvmId,
+                expirationInMinutes: minutes,
+                allowedPorts: [{ port }],
+              }),
+              { abortSignal: signal }
+            )
+          ).pipe(
+            map(({ authToken }) => ({
+              url: `https://${endpoint}`,
+              headers: { ...authToken, 'X-aws-proxy-port': `${port}` },
+              expiresAt: new Date(Date.now() + minutes * 60_000),
+            }))
           )
-        ).pipe(
-          map(({ authToken }) => ({
-            url: `https://${endpoint}`,
-            headers: { ...authToken, 'X-aws-proxy-port': `${port}` },
-            expiresAt: new Date(Date.now() + minutes * 60_000),
-          }))
         )
       )
     );
   }
 
-  stop(): Observable<this> {
+  async stop(): Promise<this> {
     if (this.record) {
       const { microvmId } = this.record;
-      return defer(() => {
-        this.commands.forEach((controller) => controller.abort(new Error('Sandbox stopped')));
-        return this.terminate(microvmId);
-      }).pipe(map(() => this));
-    }
-    return defer(() => this.microvms.send(new ListMicrovmsCommand({ imageIdentifier: this.imageArn }))).pipe(
-      switchMap(({ items = [] }) => {
-        const live = items.flatMap(({ microvmId, state }) =>
-          microvmId && state && !DEAD.includes(state) ? microvmId : []
-        );
-        // A VM's end doesn't reach an open response until the connection times out, a minute later.
-        this.commands.forEach((controller) => controller.abort(new Error('Sandbox stopped')));
-        return live.length ? forkJoin(live.map((microvmIdentifier) => this.terminate(microvmIdentifier))) : of([]);
-      }),
-      map(() => this)
-    );
-  }
-
-  suspend(): Observable<this> {
-    return defer(() =>
-      this.record
-        ? of([this.record.microvmId])
-        : from(this.microvms.send(new ListMicrovmsCommand({ imageIdentifier: this.imageArn }))).pipe(
-            map(({ items = [] }) =>
-              items.flatMap(({ microvmId, state }) => (microvmId && state && !DEAD.includes(state) ? microvmId : []))
-            )
-          )
-    ).pipe(
-      switchMap((live) => {
-        // A suspended VM's open response doesn't end until the connection times out, a minute later.
-        this.commands.forEach((controller) => controller.abort(new Error('Sandbox suspended')));
-        return live.length
-          ? forkJoin(
-              live.map((microvmIdentifier) =>
-                from(this.microvms.send(new SuspendMicrovmCommand({ microvmIdentifier }))).pipe(
-                  // One suspended or ended already is what suspend wanted.
-                  catchError((error) =>
-                    isNotFound(error) || error?.name === 'ConflictException' ? of(undefined) : throwError(() => error)
-                  ),
-                  switchMap(() =>
-                    defer(() => this.microvms.send(new GetMicrovmCommand({ microvmIdentifier }))).pipe(
-                      map(({ state }) => state),
-                      catchError((error) => (isNotFound(error) ? of(undefined) : throwError(() => error))),
-                      repeat({ delay: this.environment.pollInterval ?? POLL.delay }),
-                      first((state) => state === undefined || state === 'SUSPENDED' || DEAD.includes(state))
-                    )
-                  )
-                )
-              )
-            )
-          : of([]);
-      }),
-      map(() => this)
-    );
-  }
-
-  resume(): Observable<this> {
-    return defer(() =>
-      this.record
-        ? of([this.record.microvmId])
-        : from(this.microvms.send(new ListMicrovmsCommand({ imageIdentifier: this.imageArn }))).pipe(
-            map(({ items = [] }) =>
-              items.flatMap(({ microvmId, state }) => (microvmId && state && !DEAD.includes(state) ? microvmId : []))
-            )
-          )
-    ).pipe(
-      switchMap((live) =>
-        live.length
-          ? forkJoin(
-              live.map((microvmIdentifier) =>
-                from(this.microvms.send(new ResumeMicrovmCommand({ microvmIdentifier }))).pipe(
-                  // One running already is what resume wanted, and one that ended is for `vm()` to say.
-                  catchError((error) =>
-                    isNotFound(error) || error?.name === 'ConflictException' ? of(undefined) : throwError(() => error)
-                  ),
-                  switchMap(() =>
-                    defer(() => this.microvms.send(new GetMicrovmCommand({ microvmIdentifier }))).pipe(
-                      map(({ state }) => state),
-                      catchError((error) => (isNotFound(error) ? of(undefined) : throwError(() => error))),
-                      repeat({ delay: this.environment.pollInterval ?? POLL.delay }),
-                      first((state) => state === undefined || state === 'RUNNING' || DEAD.includes(state))
-                    )
-                  )
-                )
-              )
-            )
-          : of([])
-      ),
-      // A prebuilt sandbox's VM that ended says so, and an image's sandbox without one starts one.
-      switchMap(() => this.vm()),
-      map(() => this)
-    );
-  }
-
-  status(): Observable<SandboxMetadata> {
-    // Its image was built before it started.
-    if (this.record) {
-      const { microvmId: microvmIdentifier } = this.record;
-      return defer(() => this.microvms.send(new GetMicrovmCommand({ microvmIdentifier }))).pipe(
-        catchError((error) =>
-          isNotFound(error) ? of({ state: undefined, startedAt: undefined }) : throwError(() => error)
-        ),
-        map(({ state, startedAt }): SandboxMetadata => {
-          const live = !!state && !DEAD.includes(state) && !!startedAt;
-          return {
-            name: this.sandboxId,
-            runtime: 'aws.microvm',
-            meta: this.record!.meta,
-            status: !live ? 'stopped' : ASLEEP.includes(state!) ? 'suspended' : 'running',
-            startedAt: live ? startedAt : undefined,
-            expiresAt: live ? new Date(startedAt!.getTime() + LIFETIME * 1000) : undefined,
-          };
-        })
+      return lastValueFrom(
+        defer(() => {
+          this.commands.forEach((controller) => controller.abort(new Error('Sandbox stopped')));
+          return this.terminate(microvmId);
+        }).pipe(map(() => this))
       );
     }
-    const imageIdentifier = this.imageArn;
-    return forkJoin({
-      image: defer(() => this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier }))),
-      live: defer(() => this.microvms.send(new ListMicrovmsCommand({ imageIdentifier }))).pipe(
-        map(({ items = [] }) => items.find(({ state, startedAt }) => state && !DEAD.includes(state) && startedAt))
-      ),
-    }).pipe(
-      switchMap(
-        ({ image: { state, latestActiveImageVersion, latestFailedImageVersion: imageVersion, tags }, live }) => {
-          const vm = {
-            name: this.sandboxId,
-            runtime: 'aws.microvm' as const,
-            meta: Object.fromEntries(
-              Object.entries(tags ?? {})
-                .filter(([key]) => key.startsWith(META_TAG))
-                .map(([key, value]) => [key.slice(META_TAG.length), value])
-            ),
-            startedAt: live?.startedAt,
-            expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
-          };
-          if ((state === 'CREATE_FAILED' || state === 'UPDATE_FAILED') && imageVersion) {
-            return from(this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier, imageVersion }))).pipe(
-              map(({ stateReason }): SandboxMetadata => ({ status: 'failed', reason: stateReason, ...vm }))
-            );
-          }
-          return of<SandboxMetadata>({
-            status:
-              !latestActiveImageVersion || state?.endsWith('ING')
-                ? 'pending'
-                : !live
-                  ? 'stopped'
-                  : ASLEEP.includes(live.state!)
-                    ? 'suspended'
-                    : 'running',
-            ...vm,
-          });
-        }
+    return lastValueFrom(
+      defer(() => this.microvms.send(new ListMicrovmsCommand({ imageIdentifier: this.imageArn }))).pipe(
+        switchMap(({ items = [] }) => {
+          const live = items.flatMap(({ microvmId, state }) =>
+            microvmId && state && !DEAD.includes(state) ? microvmId : []
+          );
+          // A VM's end doesn't reach an open response until the connection times out, a minute later.
+          this.commands.forEach((controller) => controller.abort(new Error('Sandbox stopped')));
+          return live.length ? forkJoin(live.map((microvmIdentifier) => this.terminate(microvmIdentifier))) : of([]);
+        }),
+        map(() => this)
       )
     );
   }
 
-  delete(): Observable<this> {
+  async suspend(): Promise<this> {
+    return lastValueFrom(
+      defer(() =>
+        this.record
+          ? of([this.record.microvmId])
+          : from(this.microvms.send(new ListMicrovmsCommand({ imageIdentifier: this.imageArn }))).pipe(
+              map(({ items = [] }) =>
+                items.flatMap(({ microvmId, state }) => (microvmId && state && !DEAD.includes(state) ? microvmId : []))
+              )
+            )
+      ).pipe(
+        switchMap((live) => {
+          // A suspended VM's open response doesn't end until the connection times out, a minute later.
+          this.commands.forEach((controller) => controller.abort(new Error('Sandbox suspended')));
+          return live.length
+            ? forkJoin(
+                live.map((microvmIdentifier) =>
+                  from(this.microvms.send(new SuspendMicrovmCommand({ microvmIdentifier }))).pipe(
+                    // One suspended or ended already is what suspend wanted.
+                    catchError((error) =>
+                      isNotFound(error) || error?.name === 'ConflictException' ? of(undefined) : throwError(() => error)
+                    ),
+                    switchMap(() =>
+                      defer(() => this.microvms.send(new GetMicrovmCommand({ microvmIdentifier }))).pipe(
+                        map(({ state }) => state),
+                        catchError((error) => (isNotFound(error) ? of(undefined) : throwError(() => error))),
+                        repeat({ delay: this.environment.pollInterval ?? POLL.delay }),
+                        first((state) => state === undefined || state === 'SUSPENDED' || DEAD.includes(state))
+                      )
+                    )
+                  )
+                )
+              )
+            : of([]);
+        }),
+        map(() => this)
+      )
+    );
+  }
+
+  async resume(): Promise<this> {
+    return lastValueFrom(
+      defer(() =>
+        this.record
+          ? of([this.record.microvmId])
+          : from(this.microvms.send(new ListMicrovmsCommand({ imageIdentifier: this.imageArn }))).pipe(
+              map(({ items = [] }) =>
+                items.flatMap(({ microvmId, state }) => (microvmId && state && !DEAD.includes(state) ? microvmId : []))
+              )
+            )
+      ).pipe(
+        switchMap((live) =>
+          live.length
+            ? forkJoin(
+                live.map((microvmIdentifier) =>
+                  from(this.microvms.send(new ResumeMicrovmCommand({ microvmIdentifier }))).pipe(
+                    // One running already is what resume wanted, and one that ended is for `vm()` to say.
+                    catchError((error) =>
+                      isNotFound(error) || error?.name === 'ConflictException' ? of(undefined) : throwError(() => error)
+                    ),
+                    switchMap(() =>
+                      defer(() => this.microvms.send(new GetMicrovmCommand({ microvmIdentifier }))).pipe(
+                        map(({ state }) => state),
+                        catchError((error) => (isNotFound(error) ? of(undefined) : throwError(() => error))),
+                        repeat({ delay: this.environment.pollInterval ?? POLL.delay }),
+                        first((state) => state === undefined || state === 'RUNNING' || DEAD.includes(state))
+                      )
+                    )
+                  )
+                )
+              )
+            : of([])
+        ),
+        // A prebuilt sandbox's VM that ended says so, and an image's sandbox without one starts one.
+        switchMap(() => this.vm()),
+        map(() => this)
+      )
+    );
+  }
+
+  async status(): Promise<SandboxMetadata> {
+    // Its image was built before it started.
+    if (this.record) {
+      const { microvmId: microvmIdentifier } = this.record;
+      return lastValueFrom(
+        defer(() => this.microvms.send(new GetMicrovmCommand({ microvmIdentifier }))).pipe(
+          catchError((error) =>
+            isNotFound(error) ? of({ state: undefined, startedAt: undefined }) : throwError(() => error)
+          ),
+          map(({ state, startedAt }): SandboxMetadata => {
+            const live = !!state && !DEAD.includes(state) && !!startedAt;
+            return {
+              name: this.sandboxId,
+              runtime: 'aws.microvm',
+              meta: this.record!.meta,
+              status: !live ? 'stopped' : ASLEEP.includes(state!) ? 'suspended' : 'running',
+              startedAt: live ? startedAt : undefined,
+              expiresAt: live ? new Date(startedAt!.getTime() + LIFETIME * 1000) : undefined,
+            };
+          })
+        )
+      );
+    }
+    const imageIdentifier = this.imageArn;
+    return lastValueFrom(
+      forkJoin({
+        image: defer(() => this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier }))),
+        live: defer(() => this.microvms.send(new ListMicrovmsCommand({ imageIdentifier }))).pipe(
+          map(({ items = [] }) => items.find(({ state, startedAt }) => state && !DEAD.includes(state) && startedAt))
+        ),
+      }).pipe(
+        switchMap(
+          ({ image: { state, latestActiveImageVersion, latestFailedImageVersion: imageVersion, tags }, live }) => {
+            const vm = {
+              name: this.sandboxId,
+              runtime: 'aws.microvm' as const,
+              meta: Object.fromEntries(
+                Object.entries(tags ?? {})
+                  .filter(([key]) => key.startsWith(META_TAG))
+                  .map(([key, value]) => [key.slice(META_TAG.length), value])
+              ),
+              startedAt: live?.startedAt,
+              expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
+            };
+            if ((state === 'CREATE_FAILED' || state === 'UPDATE_FAILED') && imageVersion) {
+              return from(
+                this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier, imageVersion }))
+              ).pipe(map(({ stateReason }): SandboxMetadata => ({ status: 'failed', reason: stateReason, ...vm })));
+            }
+            return of<SandboxMetadata>({
+              status:
+                !latestActiveImageVersion || state?.endsWith('ING')
+                  ? 'pending'
+                  : !live
+                    ? 'stopped'
+                    : ASLEEP.includes(live.state!)
+                      ? 'suspended'
+                      : 'running',
+              ...vm,
+            });
+          }
+        )
+      )
+    );
+  }
+
+  async delete(): Promise<this> {
     if (this.record) {
       const { bucket: Bucket, microvmId } = this.record;
       // The prebuilt image is never its to delete: only its VM and its record are its own.
-      return this.stop().pipe(
-        switchMap(() => this.s3.send(new DeleteObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))),
-        map(() => this)
+      return lastValueFrom(
+        defer(() => this.stop()).pipe(
+          switchMap(() => this.s3.send(new DeleteObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))),
+          map(() => this)
+        )
       );
     }
-    return this.stop().pipe(
-      switchMap(() => this.image.delete()),
-      last(),
-      map(() => this)
+    return lastValueFrom(
+      defer(() => this.stop()).pipe(
+        switchMap(() => this.image.delete()),
+        last(),
+        map(() => this)
+      )
     );
   }
 

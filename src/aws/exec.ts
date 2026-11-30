@@ -1,6 +1,7 @@
 import { CloudWatchLogsClient, paginateFilterLogEvents, StartLiveTailCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { gunzipSync, gzipSync } from 'zlib';
 import {
+  concat,
   concatMap,
   defer,
   delay,
@@ -21,6 +22,7 @@ import {
   ReplaySubject,
   scan,
   share,
+  Subject,
   switchMap,
   take,
   takeUntil,
@@ -55,13 +57,50 @@ export const framesOf = (): OperatorFunction<Uint8Array, ExecFrame> => (chunks) 
   });
 
 /**
+ * Each iteration subscribes anew and holds what arrives until it's asked for. An iteration ended early unsubscribes
+ * once its next value, or the end, arrives.
+ */
+export const toAsyncIterable = <T>(source: Observable<T>): AsyncIterable<T> => ({
+  async *[Symbol.asyncIterator]() {
+    const arrived: T[] = [];
+    let ended: { error?: unknown } | undefined;
+    let wake: (() => void) | undefined;
+    const subscription = source.subscribe({
+      next: (value) => (arrived.push(value), wake?.()),
+      error: (error) => ((ended = { error }), wake?.()),
+      complete: () => ((ended = {}), wake?.()),
+    });
+    try {
+      for (;;) {
+        if (arrived.length) {
+          yield arrived.shift()!;
+        } else if (ended) {
+          if ('error' in ended) throw ended.error;
+          return;
+        } else {
+          await new Promise<void>((resolve) => (wake = resolve));
+          wake = undefined;
+        }
+      }
+    } finally {
+      subscription.unsubscribe();
+    }
+  },
+});
+
+/**
  * A command's handle over its frames, emitted once, completing with them. Unsubscribing stops waiting and fails the
  * handle; the command runs on until it exits or times out.
  */
 export const execOf = (cmdId: () => string, source: Observable<ExecFrame>): Observable<Exec> =>
   new Observable<Exec>((subscriber) => {
-    // Only a subscriber that's late to a running command needs these.
+    // A reader late to a running command gets its last 32.
     const frames = new ReplaySubject<ExecFrame>(32);
+    // The first reader gets every frame from the start, up to twice what stdout and stderr keep: its handle reaches it
+    // some ticks after the command has started writing.
+    let held: ExecFrame[] | undefined = [];
+    let heldBytes = 0;
+    const live = new Subject<ExecFrame>();
     let stdout = Buffer.alloc(0);
     let stderr = Buffer.alloc(0);
     let truncated = false;
@@ -77,7 +116,13 @@ export const execOf = (cmdId: () => string, source: Observable<ExecFrame>): Obse
       get truncated() {
         return truncated;
       },
-      frames: frames.asObservable(),
+      frames: toAsyncIterable(
+        defer(() => {
+          const early = held;
+          held = undefined;
+          return early ? concat(from(early), live) : frames;
+        })
+      ),
       stdout: async () => stdout.toString(),
       stderr: async () => stderr.toString(),
       wait: () =>
@@ -110,13 +155,21 @@ export const execOf = (cmdId: () => string, source: Observable<ExecFrame>): Obse
         })
       )
       .subscribe({
-        next: (frame) => frames.next(frame),
+        next: (frame) => {
+          heldBytes += frame.payload.length;
+          held?.push(frame);
+          if (heldBytes > 2 * RETAINED.bytes) held = undefined;
+          frames.next(frame);
+          live.next(frame);
+        },
         error: (error) => {
           frames.error(error);
+          live.error(error);
           subscriber.error(error);
         },
         complete: () => {
           frames.complete();
+          live.complete();
           subscriber.complete();
         },
       });
@@ -124,6 +177,7 @@ export const execOf = (cmdId: () => string, source: Observable<ExecFrame>): Obse
     return () => {
       subscription.unsubscribe();
       frames.error(new Error('Exec abandoned'));
+      live.error(new Error('Exec abandoned'));
     };
   });
 

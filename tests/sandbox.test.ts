@@ -1,23 +1,18 @@
 import { Logger } from '@scaffoldly/rowdy';
 import { CdkInstrumentation } from '../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { CommandFinished, RowdyInstrumentation, Sandbox, SandboxOptions } from '@scaffoldly/rowdy/sandbox';
+import {
+  CommandFinished,
+  CustomSandboxOptions,
+  RowdyInstrumentation,
+  Sandbox,
+  SandboxFactory,
+  SandboxMetadata,
+  SandboxOptions,
+} from '@scaffoldly/rowdy/sandbox';
 import { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 import { InvokeWithResponseStreamResponseEvent, LambdaClient } from '@aws-sdk/client-lambda';
-import {
-  EMPTY,
-  from,
-  lastValueFrom,
-  map,
-  NEVER,
-  Observable,
-  of,
-  Subject,
-  switchMap,
-  throwError,
-  timer,
-  toArray,
-} from 'rxjs';
+import { EMPTY, from, lastValueFrom, map, NEVER, Observable, of, Subject, throwError, timer, toArray } from 'rxjs';
 import { PassThrough } from 'stream';
 import { ROWDY_LAYERS } from '../src/api/internal/layers';
 import { IAMClient } from '@aws-sdk/client-iam';
@@ -30,7 +25,7 @@ import { SandboxEnvironment } from '../src/sandbox/internal/environment';
 import { Credentials } from '../src/aws/credentials';
 import { LambdaMicrovmsClient } from '@aws-sdk/client-lambda-microvms';
 import { Exec, ExecFinished, ExecFrame } from '../src/api/types';
-import { CmdId, execOf } from '../src/aws/exec';
+import { CmdId, execOf, toAsyncIterable } from '../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import { S3Client } from '@aws-sdk/client-s3';
 import { SandboxError } from '../src/sandbox/internal/compute';
@@ -67,6 +62,22 @@ const _options: SandboxOptions[] = [
   { runtime: 'aws.microvm', memory: 600 },
 ];
 
+// A runtime of the caller's own is typed by its R; rowdy's Sandbox takes only rowdy's runtimes.
+const _custom = async (local: SandboxFactory<'local.firecracker'>): Promise<void> => {
+  const options: Parameters<typeof local.create>[0] = { runtime: 'local.firecracker', memory: 600 };
+  const _o: CustomSandboxOptions<'local.firecracker'> | undefined = options;
+  const sandbox = await local.create(options);
+  const _runtime: 'local.firecracker' = sandbox.runtime;
+  const _stopped: SandboxMetadata<'local.firecracker'> = await sandbox.stop();
+  const _listed: 'local.firecracker' = (await local.list()).sandboxes[0]!.runtime;
+  // @ts-expect-error A custom factory takes only its own runtime.
+  await local.create({ runtime: 'aws.lambda' });
+  // @ts-expect-error rowdy's Sandbox runs only rowdy's runtimes.
+  await Sandbox.create({ runtime: 'local.firecracker' });
+  const _rowdy: SandboxFactory = Sandbox;
+  const _default: 'aws.lambda' | 'aws.microvm' = (await Sandbox.create()).runtime;
+};
+
 const missing = (): Observable<never> =>
   throwError(() => Object.assign(new Error('missing'), { name: 'ResourceNotFoundException' }));
 
@@ -81,13 +92,13 @@ describe('sandbox', () => {
   beforeEach(() => {
     observe = jest.spyOn(LambdaFunction.prototype, 'observe').mockImplementation(deployed);
     // A get looks a name up on every runtime, and one a test doesn't set up hasn't got it.
-    jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(missing);
+    jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(() => lastValueFrom(missing()));
     jest.spyOn(LambdaFunction.prototype, 'withArn').mockImplementation(missing);
     // Where a build is, as AWS would say for one that's done.
     [MicrovmCompute, LambdaCompute].forEach((compute) =>
       jest
         .spyOn(compute.prototype, 'status')
-        .mockReturnValue(of({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'running' }))
+        .mockResolvedValue({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'running' })
     );
   });
 
@@ -152,14 +163,15 @@ describe('sandbox', () => {
 
     it('runs a microvm on its own compute', async () => {
       const create = jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
 
       const sandbox = await SandboxImpl.create();
 
       expect(sandbox['compute']).toBeInstanceOf(MicrovmCompute);
       expect(create).toHaveBeenCalledWith(
-        expect.objectContaining({ image: 'scaffoldly/sandbox', memory: 512, env: {} })
+        expect.objectContaining({ image: 'scaffoldly/sandbox', memory: 512, env: {} }),
+        expect.any(AbortSignal)
       );
       expect(observe).not.toHaveBeenCalled();
     });
@@ -177,7 +189,7 @@ describe('sandbox', () => {
       const name = jest.fn();
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute, spec) {
         name(spec.name);
-        return of(this);
+        return Promise.resolve(this);
       });
       const lambda = jest.spyOn(LambdaFunction.prototype, 'withName');
 
@@ -481,7 +493,7 @@ describe('sandbox', () => {
 
       it('takes logLevel on get too, for a process that never creates', async () => {
         jest.spyOn(LambdaCompute.prototype, 'attach').mockImplementation(function (this: LambdaCompute) {
-          return of(this);
+          return Promise.resolve(this);
         });
 
         const sandbox = await SandboxImpl.get({ name: FUNCTION_NAME, logLevel: 'error' });
@@ -633,9 +645,9 @@ describe('sandbox', () => {
   describe("the sandbox's signal", () => {
     const microvm = (signal: AbortSignal): Promise<Sandbox> => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
-      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(NEVER);
+      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(lastValueFrom(NEVER));
       return Sandbox.create({ runtime: 'aws.microvm', signal });
     };
 
@@ -683,7 +695,7 @@ describe('sandbox', () => {
 
       beforeEach(() => {
         stop = jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
-          return of(this);
+          return Promise.resolve(this);
         });
       });
 
@@ -698,7 +710,7 @@ describe('sandbox', () => {
 
       it('stops one reached by get', async () => {
         jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
-          return of(this);
+          return Promise.resolve(this);
         });
         const controller = new AbortController();
         await Sandbox.get({
@@ -735,7 +747,7 @@ describe('sandbox', () => {
 
       it('has nothing to stop when aborted during create', async () => {
         const deploy = new Subject<never>();
-        jest.spyOn(MicrovmCompute.prototype, 'create').mockReturnValue(deploy);
+        jest.spyOn(MicrovmCompute.prototype, 'create').mockReturnValue(lastValueFrom(deploy));
         const controller = new AbortController();
         const created = Sandbox.create({ runtime: 'aws.microvm', signal: controller.signal });
         await Promise.resolve();
@@ -747,7 +759,7 @@ describe('sandbox', () => {
       });
 
       it('survives a stop that fails', async () => {
-        stop.mockReturnValue(throwError(() => new Error('nope')));
+        stop.mockRejectedValue(new Error('nope'));
         const controller = new AbortController();
         await microvm(controller.signal);
 
@@ -785,9 +797,9 @@ describe('sandbox', () => {
 
     const microvm = async (): Promise<Sandbox> => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
-      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(NEVER);
+      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(lastValueFrom(NEVER));
       return Sandbox.create({ runtime: 'aws.microvm' });
     };
 
@@ -797,7 +809,7 @@ describe('sandbox', () => {
       process.removeAllListeners('SIGINT');
       kill = jest.spyOn(process, 'kill').mockReturnValue(true);
       stop = jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
     });
 
@@ -819,7 +831,7 @@ describe('sandbox', () => {
     });
 
     it('still exits when stop fails', async () => {
-      stop.mockReturnValue(throwError(() => new Error('nope')));
+      stop.mockRejectedValue(new Error('nope'));
       const sandbox = await microvm();
       void sandbox.runCommand('sleep', ['60']);
       await settled();
@@ -833,9 +845,9 @@ describe('sandbox', () => {
     it("rejects with the command's own failure", async () => {
       const failed = new Subject<never>();
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
-      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(failed);
+      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(lastValueFrom(failed));
       const sandbox = await Sandbox.create({ runtime: 'aws.microvm' });
       const command = sandbox.runCommand('sleep', ['60']);
       await settled();
@@ -873,10 +885,15 @@ describe('sandbox', () => {
 
     it('listens only while a command runs', async () => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
-      const exec = { cmdId: 'c', exitCode: 0, frames: EMPTY, wait: async () => exec } as unknown as ExecFinished;
-      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(of(exec));
+      const exec = {
+        cmdId: 'c',
+        exitCode: 0,
+        frames: toAsyncIterable(EMPTY),
+        wait: async () => exec,
+      } as unknown as ExecFinished;
+      jest.spyOn(MicrovmCompute.prototype, 'exec').mockResolvedValue(exec);
       const sandbox = await Sandbox.create({ runtime: 'aws.microvm' });
 
       expect(process.listenerCount('SIGINT')).toBe(0);
@@ -1171,7 +1188,7 @@ describe('sandbox', () => {
       Object.assign(new Error('Rate exceeded'), { name: 'ThrottlingException', $metadata: { httpStatusCode: 429 } });
 
     it('say what a person can do next', async () => {
-      jest.spyOn(MicrovmCompute.prototype, 'create').mockReturnValue(throwError(throttled));
+      jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(() => Promise.reject(throttled()));
 
       await expect(Sandbox.create()).rejects.toThrow('Rate exceeded Retrying may help.');
     });
@@ -1182,9 +1199,9 @@ describe('sandbox', () => {
 
     it('say it on a command too', async () => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
-      jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(throwError(throttled));
+      jest.spyOn(MicrovmCompute.prototype, 'exec').mockImplementation(() => Promise.reject(throttled()));
       const sandbox = await Sandbox.create();
 
       await expect(sandbox.runCommand('true')).rejects.toThrow('Rate exceeded Retrying may help.');
@@ -1194,13 +1211,13 @@ describe('sandbox', () => {
   describe('files', () => {
     const microvm = (): void => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
     };
 
     it('writes each file in order, a string as UTF-8', async () => {
       microvm();
-      const write = jest.spyOn(MicrovmCompute.prototype, 'writeFile').mockReturnValue(of(undefined));
+      const write = jest.spyOn(MicrovmCompute.prototype, 'writeFile').mockResolvedValue(undefined);
       const sandbox = await Sandbox.create();
       const bytes = new Uint8Array([0, 255]);
 
@@ -1230,7 +1247,7 @@ describe('sandbox', () => {
       [{ path: 'x.txt' }, 'x.txt'],
     ])('reads %j from %s', async (file, expected) => {
       microvm();
-      const read = jest.spyOn(MicrovmCompute.prototype, 'readFile').mockReturnValue(of(Buffer.from('hi')));
+      const read = jest.spyOn(MicrovmCompute.prototype, 'readFile').mockResolvedValue(Buffer.from('hi'));
       const sandbox = await Sandbox.create();
 
       await expect(sandbox.readFileToBuffer(file)).resolves.toEqual(Buffer.from('hi'));
@@ -1239,7 +1256,7 @@ describe('sandbox', () => {
 
     it('reads a range', async () => {
       microvm();
-      const read = jest.spyOn(MicrovmCompute.prototype, 'readFile').mockReturnValue(of(Buffer.from('hi')));
+      const read = jest.spyOn(MicrovmCompute.prototype, 'readFile').mockResolvedValue(Buffer.from('hi'));
       const sandbox = await Sandbox.create();
 
       await sandbox.readFileToBuffer({ path: 'x.txt', offset: 5, length: 2 });
@@ -1249,7 +1266,7 @@ describe('sandbox', () => {
 
     it('resolves to null for a file that is not there', async () => {
       microvm();
-      jest.spyOn(MicrovmCompute.prototype, 'readFile').mockReturnValue(of(null));
+      jest.spyOn(MicrovmCompute.prototype, 'readFile').mockResolvedValue(null);
       const sandbox = await Sandbox.create();
 
       await expect(sandbox.readFileToBuffer({ path: 'missing' })).resolves.toBeNull();
@@ -1257,7 +1274,7 @@ describe('sandbox', () => {
 
     it('makes a directory', async () => {
       microvm();
-      const mkDir = jest.spyOn(MicrovmCompute.prototype, 'mkDir').mockReturnValue(of(undefined));
+      const mkDir = jest.spyOn(MicrovmCompute.prototype, 'mkDir').mockResolvedValue(undefined);
       const sandbox = await Sandbox.create();
 
       await sandbox.mkDir('cache');
@@ -1280,11 +1297,11 @@ describe('sandbox', () => {
       const order: string[] = [];
       jest.spyOn(MicrovmCompute.prototype, method).mockImplementation(function (this: MicrovmCompute) {
         order.push(method);
-        return of(this);
+        return Promise.resolve(this);
       });
       jest.spyOn(MicrovmCompute.prototype, 'status').mockImplementation(() => {
         order.push('status');
-        return of({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'suspended' });
+        return Promise.resolve({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'suspended' });
       });
       const sandbox = await Sandbox.create();
       order.length = 0;
@@ -1312,7 +1329,7 @@ describe('sandbox', () => {
       microvm();
       const url = jest
         .spyOn(MicrovmCompute.prototype, 'url')
-        .mockReturnValue(of({ url: 'https://vm.example', headers: {}, expiresAt: new Date(0) }));
+        .mockResolvedValue({ url: 'https://vm.example', headers: {}, expiresAt: new Date(0) });
       const sandbox = await Sandbox.create();
 
       await sandbox.url();
@@ -1328,10 +1345,17 @@ describe('sandbox', () => {
   describe('a detached command', () => {
     const running = (): { frames: Subject<ExecFrame>; exec: jest.SpyInstance } => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       const frames = new Subject<ExecFrame>();
-      const exec = jest.spyOn(MicrovmCompute.prototype, 'exec').mockReturnValue(execOf(() => 'c', frames));
+      // Followed until it exits or the signal aborts, as a compute's exec is.
+      const exec = jest.spyOn(MicrovmCompute.prototype, 'exec').mockImplementation(
+        (_, signal) =>
+          new Promise((resolve, reject) => {
+            const following = execOf(() => 'c', frames).subscribe({ next: resolve, error: reject });
+            signal.addEventListener('abort', () => following.unsubscribe(), { once: true });
+          })
+      );
       return { frames, exec };
     };
 
@@ -1351,6 +1375,23 @@ describe('sandbox', () => {
       frames.complete();
       await expect(command.wait()).resolves.toMatchObject({ exitCode: 0 });
       expect(written.join('')).toBe('later');
+    });
+
+    it("says the command's own result when its output can't be written", async () => {
+      const { frames } = running();
+      const sandbox = await Sandbox.create();
+      const stdout = Object.assign(new PassThrough(), {
+        write: () => {
+          throw new Error('closed');
+        },
+      });
+
+      const command = await sandbox.runCommand({ cmd: 'sleep', detached: true, stdout });
+      frames.next({ stream: EXEC_STREAM.STDOUT, payload: Buffer.from('later') });
+      frames.next({ stream: EXEC_STREAM.EXIT, payload: Buffer.from('{"code":4}') });
+      frames.complete();
+
+      await expect(command.wait()).resolves.toMatchObject({ exitCode: 4 });
     });
 
     it('lets go of the command on abort, without stopping anything', async () => {
@@ -1381,10 +1422,10 @@ describe('sandbox', () => {
   describe('stop', () => {
     it('stops its compute', async () => {
       const stop = jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       const sandbox = await Sandbox.create({ runtime: 'aws.microvm' });
 
@@ -1403,10 +1444,10 @@ describe('sandbox', () => {
   describe('disposal', () => {
     it('stops a sandbox that can stop', async () => {
       const stop = jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
 
       {
@@ -1430,12 +1471,12 @@ describe('sandbox', () => {
   describe('metadata', () => {
     it('is what AWS said when it was made, and again after each call that asks', async () => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       const status = jest
         .spyOn(MicrovmCompute.prototype, 'status')
-        .mockReturnValueOnce(of({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, status: 'pending' }))
-        .mockReturnValueOnce(of({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, status: 'stopped' }));
+        .mockResolvedValueOnce({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, status: 'pending' })
+        .mockResolvedValueOnce({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, status: 'stopped' });
       const sandbox = await Sandbox.create({ runtime: 'aws.microvm', wait: false });
 
       expect(sandbox).toMatchObject({
@@ -1483,23 +1524,21 @@ describe('sandbox', () => {
 
     // A microVM sandbox whose commands exit at once, and whose `create` waits for `ready` when given.
     const microvm = (ready?: Promise<void>, failure?: Error) => {
-      const imageArn = function (this: MicrovmCompute): Observable<MicrovmCompute> {
+      const imageArn = function (this: MicrovmCompute): Promise<MicrovmCompute> {
         this['image'].withArn(IMAGE);
-        return of(this);
+        return Promise.resolve(this);
       };
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        if (failure) return throwError(() => failure);
-        return ready
-          ? from(ready.then(() => imageArn.call(this))).pipe(switchMap((made) => made))
-          : imageArn.call(this);
+        if (failure) return Promise.reject(failure);
+        return ready ? ready.then(() => imageArn.call(this)) : imageArn.call(this);
       });
       jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(imageArn);
       const stop = jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       const exec = jest
         .spyOn(MicrovmCompute.prototype, 'exec')
-        .mockImplementation(() => execOf(() => 'c', from([exited])));
+        .mockImplementation(() => lastValueFrom(execOf(() => 'c', from([exited]))));
       return { exec, stop };
     };
 
@@ -1761,7 +1800,7 @@ describe('sandbox', () => {
         const { sandbox } = await start(payload(execFrame(EXEC_STREAM.STDOUT, Buffer.from('out'))), exited);
 
         const exec = await lastValueFrom(run(lambdaOf(sandbox)));
-        const frames = await lastValueFrom(exec.frames.pipe(toArray()));
+        const frames = await lastValueFrom(from(exec.frames).pipe(toArray()));
 
         expect(frames.map(({ stream }) => stream)).toEqual([EXEC_STREAM.STDOUT, EXEC_STREAM.EXIT]);
       });
@@ -1983,7 +2022,7 @@ describe('sandbox', () => {
 
     it('names the sandbox get looked up, and says what it found', async () => {
       jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       jest.spyOn(LambdaFunction.prototype, 'withArn').mockImplementation(missing);
 
@@ -2031,10 +2070,10 @@ describe('sandbox', () => {
         exitCode: 3,
         truncated: true,
         stdout: 'sekrit-out',
-        frames: EMPTY,
+        frames: toAsyncIterable(EMPTY),
         wait: async () => exec,
       };
-      jest.spyOn(sandbox['compute'], 'exec').mockReturnValue(of(exec as unknown as Exec));
+      jest.spyOn(sandbox['compute'], 'exec').mockResolvedValue(exec as unknown as Exec);
 
       await sandbox.runCommand('ls', ['--token', 'sekrit-arg']);
 
@@ -2058,7 +2097,7 @@ describe('sandbox', () => {
       const exec = { cmdId: 'c-2', exitCode: 0, truncated: false, stdout: async () => '', stderr: async () => '' };
       jest
         .spyOn(sandbox['compute'], 'exec')
-        .mockReturnValue(of({ ...exec, frames: EMPTY, wait: async () => exec } as unknown as Exec));
+        .mockResolvedValue({ ...exec, frames: toAsyncIterable(EMPTY), wait: async () => exec } as unknown as Exec);
 
       await sandbox.runCommand({ cmd: 'node', args: ['-e', 'sekrit-code'], cwd: '/work' });
 
@@ -2074,21 +2113,21 @@ describe('sandbox', () => {
 
     it("says a file's path and size, an endpoint's port, and none of what's in them", async () => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       const sandbox = await SandboxImpl.create({ runtime: 'aws.microvm' });
-      jest.spyOn(sandbox['compute'], 'readFile').mockReturnValue(of(Buffer.from('sekrit-file')));
-      jest.spyOn(sandbox['compute'], 'mkDir').mockReturnValue(of(undefined));
-      jest
-        .spyOn(sandbox['compute'], 'url')
-        .mockReturnValue(
-          of({ url: 'https://vm.example', headers: { 'X-aws-proxy-auth': 'sekrit-token' }, expiresAt: new Date() })
-        );
+      jest.spyOn(sandbox['compute'], 'readFile').mockResolvedValue(Buffer.from('sekrit-file'));
+      jest.spyOn(sandbox['compute'], 'mkDir').mockResolvedValue(undefined);
+      jest.spyOn(sandbox['compute'], 'url').mockResolvedValue({
+        url: 'https://vm.example',
+        headers: { 'X-aws-proxy-auth': 'sekrit-token' },
+        expiresAt: new Date(),
+      });
 
-      jest.spyOn(sandbox['compute'], 'writeFile').mockReturnValue(of(undefined));
+      jest.spyOn(sandbox['compute'], 'writeFile').mockResolvedValue(undefined);
       jest
         .spyOn(sandbox['compute'], 'output')
-        .mockReturnValue(of({ text: 'sekrit-text', cursor: 'x', exitCode: 0, dropped: true }));
+        .mockResolvedValue({ text: 'sekrit-text', cursor: 'x', exitCode: 0, dropped: true });
 
       await sandbox.readFileToBuffer({ path: 'a.txt', cwd: '/work', offset: 2, length: 4 });
       await sandbox.mkDir('/work/out');
@@ -2126,15 +2165,15 @@ describe('sandbox', () => {
 
     it('says the status a call left the sandbox in, not the one it found', async () => {
       jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
       const sandbox = await SandboxImpl.create({ runtime: 'aws.microvm' });
       jest
         .spyOn(MicrovmCompute.prototype, 'status')
-        .mockReturnValue(of({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'stopped' }));
+        .mockResolvedValue({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'stopped' });
 
       await sandbox.stop();
 
@@ -2162,14 +2201,14 @@ describe('sandbox', () => {
     it('connects to a microvm by its name, when no function has it', async () => {
       withArn.mockImplementation(missing);
       const attach = jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME })) as SandboxImpl;
 
       expect(sandbox['compute']).toBeInstanceOf(MicrovmCompute);
       expect(sandbox.runtime).toBe('aws.microvm');
-      expect(attach).toHaveBeenCalledWith(FUNCTION_NAME, undefined);
+      expect(attach).toHaveBeenCalledWith(FUNCTION_NAME, undefined, expect.any(AbortSignal));
     });
 
     it('connects to the sandbox without deploying', async () => {
@@ -2183,7 +2222,7 @@ describe('sandbox', () => {
     });
 
     it('finds the sandbox when the other runtime completes without one', async () => {
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockReturnValue(EMPTY);
+      jest.spyOn(MicrovmCompute.prototype, 'attach').mockResolvedValue(undefined);
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME })) as SandboxImpl;
 
@@ -2192,7 +2231,7 @@ describe('sandbox', () => {
 
     it('is missing when every runtime completes without one', async () => {
       withArn.mockImplementation(missing);
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockReturnValue(EMPTY);
+      jest.spyOn(MicrovmCompute.prototype, 'attach').mockResolvedValue(undefined);
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toMatchObject({
         name: 'ResourceNotFoundException',
@@ -2202,7 +2241,7 @@ describe('sandbox', () => {
 
     it("says another runtime's failure when one only completes without the sandbox", async () => {
       withArn.mockReturnValue(throwError(() => Object.assign(new Error('slow down'), { name: 'ThrottlingException' })));
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockReturnValue(EMPTY);
+      jest.spyOn(MicrovmCompute.prototype, 'attach').mockResolvedValue(undefined);
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow('slow down');
     });
@@ -2213,7 +2252,7 @@ describe('sandbox', () => {
       withArn.mockImplementation(missing);
       // Found after the other runtime has missed, so its miss is traced to the end.
       jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
-        return timer(20).pipe(map(() => this));
+        return lastValueFrom(timer(20).pipe(map(() => this)));
       });
 
       await Sandbox.get({ name: FUNCTION_NAME });
@@ -2233,7 +2272,7 @@ describe('sandbox', () => {
     it("finds one runtime's sandbox when the other refuses the lookup", async () => {
       jest
         .spyOn(MicrovmCompute.prototype, 'attach')
-        .mockReturnValue(throwError(() => Object.assign(new Error('denied'), { name: 'AccessDeniedException' })));
+        .mockRejectedValue(Object.assign(new Error('denied'), { name: 'AccessDeniedException' }));
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME })) as SandboxImpl;
 
@@ -2244,16 +2283,14 @@ describe('sandbox', () => {
       withArn.mockImplementation(missing);
       jest
         .spyOn(MicrovmCompute.prototype, 'attach')
-        .mockReturnValue(throwError(() => Object.assign(new Error('denied'), { name: 'AccessDeniedException' })));
+        .mockRejectedValue(Object.assign(new Error('denied'), { name: 'AccessDeniedException' }));
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow('denied');
     });
 
     it("says another runtime's error over a denial", async () => {
       withArn.mockReturnValue(throwError(() => Object.assign(new Error('denied'), { name: 'AccessDeniedException' })));
-      jest
-        .spyOn(MicrovmCompute.prototype, 'attach')
-        .mockReturnValue(throwError(() => new Error(`Not a sandbox: ${FUNCTION_NAME}`)));
+      jest.spyOn(MicrovmCompute.prototype, 'attach').mockRejectedValue(new Error(`Not a sandbox: ${FUNCTION_NAME}`));
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow(`Not a sandbox: ${FUNCTION_NAME}`);
     });
@@ -2262,20 +2299,20 @@ describe('sandbox', () => {
       withArn.mockReturnValue(throwError(() => Object.assign(new Error('denied'), { name: 'AccessDeniedException' })));
       jest
         .spyOn(MicrovmCompute.prototype, 'attach')
-        .mockReturnValue(throwError(() => Object.assign(new Error('gone'), { name: 'ResourceNotFoundException' })));
+        .mockRejectedValue(Object.assign(new Error('gone'), { name: 'ResourceNotFoundException' }));
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow('denied');
     });
 
     it('looks only on the runtime asked for', async () => {
       const attach = jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
-        return of(this);
+        return Promise.resolve(this);
       });
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME, runtime: 'aws.microvm' })) as SandboxImpl;
 
       expect(sandbox.runtime).toBe('aws.microvm');
-      expect(attach).toHaveBeenCalledWith(FUNCTION_NAME, undefined);
+      expect(attach).toHaveBeenCalledWith(FUNCTION_NAME, undefined, expect.any(AbortSignal));
       expect(withArn).not.toHaveBeenCalled();
     });
 
@@ -2339,7 +2376,7 @@ describe('credentials', () => {
     [MicrovmCompute, LambdaCompute].forEach((compute) =>
       jest
         .spyOn(compute.prototype, 'status')
-        .mockReturnValue(of({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'running' }))
+        .mockResolvedValue({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'running' })
     )
   );
 
@@ -2352,7 +2389,7 @@ describe('credentials', () => {
   const created = async (asked: () => Promise<typeof given>): Promise<MicrovmCompute> => {
     const create = jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
       this['image'].withArn(IMAGE);
-      return of(this);
+      return Promise.resolve(this);
     });
     await Sandbox.create({ runtime: 'aws.microvm', credentials: asked });
     return create.mock.contexts[0] as MicrovmCompute;
@@ -2447,14 +2484,14 @@ describe('credentials', () => {
     jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
       seen.push(this['environment'].credentials);
       this['image'].withArn(IMAGE);
-      return of(this);
+      return Promise.resolve(this);
     });
     jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
       seen.push(this['environment'].credentials);
       this['image'].withArn(IMAGE);
-      return of(this);
+      return Promise.resolve(this);
     });
-    const list = jest.spyOn(MicrovmCompute, 'list').mockReturnValue(EMPTY);
+    const list = jest.spyOn(MicrovmCompute, 'list').mockResolvedValue([]);
 
     await Sandbox.create({ runtime: 'aws.microvm', credentials });
     jest.spyOn(LambdaFunction.prototype, 'withArn').mockImplementation(missing);
@@ -2465,7 +2502,7 @@ describe('credentials', () => {
       await expect(replayed()).resolves.toEqual(given);
     }
     expect(seen).toHaveLength(2);
-    expect(list).toHaveBeenCalledWith(credentials, expect.any(Logger));
+    expect(list).toHaveBeenCalledWith(credentials, expect.any(Logger), undefined);
   });
 
   it("stay undefined without them, for the AWS SDK's own chain", () => {

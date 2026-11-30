@@ -14,7 +14,8 @@ export type RowdyOptions = CdkOptions;
 /** What `RowdyInstrumentation.create` takes: `RowdyOptions`, and the name and version its traces are named for. */
 export type RowdyInstrumentationOptions = CdkInstrumentationOptions;
 
-interface BaseSandboxOptions extends RowdyOptions {
+/** What every runtime's options take. */
+export interface BaseSandboxOptions extends RowdyOptions {
   /** The container image to run. Defaults to `scaffoldly/sandbox`. */
   image?: string;
   /**
@@ -86,6 +87,18 @@ export interface MicrovmSandboxOptions extends BaseSandboxOptions, AwsSandboxOpt
 
 export type SandboxOptions = LambdaSandboxOptions | MicrovmSandboxOptions;
 
+/** A runtime of the caller's own, typed like rowdy's: `SandboxFactory<R>` takes these. */
+export interface CustomSandboxOptions<R extends string> extends BaseSandboxOptions {
+  /** Where the sandbox runs. */
+  runtime: R;
+  /** Milliseconds, as the runtime takes them. */
+  timeout?: number;
+  /** Memory in megabytes. */
+  memory?: number;
+  /** Environment variables for every command; a command's own `env` overrides them. */
+  env?: Record<string, string>;
+}
+
 export type { AwsCredentials } from '../aws/credentials';
 /**
  * This copy of rowdy's one instrumentation: configure it here, never through `@scaffoldly/rowdy-cdk`, which would be
@@ -94,21 +107,21 @@ export type { AwsCredentials } from '../aws/credentials';
 export { RowdyInstrumentation };
 export * from './core';
 
-/** Where a sandbox runs. */
+/** Where a sandbox runs: rowdy's own runtimes. Each type below takes another as `R`, defaulting to these. */
 export type Runtime = 'aws.lambda' | 'aws.microvm';
 
 /**
  * A sandbox as AWS said it was last: each of `Sandbox.list`'s results, what `refresh()`, `stop()`, `suspend()` and
  * `resume()` resolve to, and what a sandbox's own fields say until the next of them.
  */
-export interface SandboxMetadata {
+export interface SandboxMetadata<R extends string = Runtime> {
   /**
    * What `Sandbox.get` and `Sandbox.delete` take: `sandbox-{name}-{suffix}`, from `create`'s `name`, the same as its function's
    * or its image's. A sandbox started from a prebuilt image is its VM, and has the VM's id, `microvm-…`.
    */
   name: string;
   /** Where it runs. */
-  runtime: Runtime;
+  runtime: R;
   /** What `create` was given as `meta`. */
   meta: Record<string, string>;
   /**
@@ -126,9 +139,10 @@ export interface SandboxMetadata {
   expiresAt?: Date;
 }
 
-export interface SandboxListOptions extends Pick<SandboxOptions, 'credentials' | keyof RowdyOptions> {
+export interface SandboxListOptions<R extends string = Runtime>
+  extends Pick<SandboxOptions, 'credentials' | keyof RowdyOptions> {
   /** Only sandboxes on this runtime. Defaults to every runtime. */
-  runtime?: Runtime;
+  runtime?: R;
   /** Only sandboxes whose `meta` has every one of these. */
   meta?: Record<string, string>;
   /** Aborts the listing. */
@@ -136,27 +150,27 @@ export interface SandboxListOptions extends Pick<SandboxOptions, 'credentials' |
 }
 
 /** One page of `Sandbox.list`'s results. */
-export interface SandboxPage {
-  sandboxes: SandboxMetadata[];
+export interface SandboxPage<R extends string = Runtime> {
+  sandboxes: SandboxMetadata<R>[];
   /** `next` is null on the last page. */
   pagination: { count: number; next: string | null };
 }
 
 /** What `Sandbox.list` resolves to: its first page, and each sandbox on every page, once. */
-export type SandboxList = SandboxPage &
-  AsyncIterable<SandboxMetadata> & {
-    pages(): AsyncIterable<SandboxPage>;
-    toArray(): Promise<SandboxMetadata[]>;
+export type SandboxList<R extends string = Runtime> = SandboxPage<R> &
+  AsyncIterable<SandboxMetadata<R>> & {
+    pages(): AsyncIterable<SandboxPage<R>>;
+    toArray(): Promise<SandboxMetadata<R>[]>;
   };
 
-export interface SandboxLookup
+export interface SandboxLookup<R extends string = Runtime>
   extends Pick<SandboxOptions, keyof RowdyOptions | 'pollInterval' | 'credentials' | 'signal'> {
   /** The sandbox's `name`. */
   name: string;
   /** Refuses a sandbox whose `meta` doesn't have every one of these. */
   meta?: Record<string, string>;
   /** Looks only on this runtime. Defaults to every runtime. */
-  runtime?: Runtime;
+  runtime?: R;
 }
 
 export interface RunCommandParams {
@@ -239,7 +253,7 @@ export type CommandOutputOptions = ExecOutputOptions;
  * A running sandbox. Its metadata is as AWS said when it was made or found, or since by `refresh()`, `stop()`,
  * `suspend()` or `resume()`. Disposing of it stops it, as `stop()` does, where it can stop.
  */
-export interface Sandbox extends Readonly<SandboxMetadata>, AsyncDisposable {
+export interface Sandbox<R extends string = Runtime> extends Readonly<SandboxMetadata<R>>, AsyncDisposable {
   /** Resolves when the command exits, whatever its exit code; rejects only if it could not run. */
   runCommand(cmd: string, args?: string[], options?: RunCommandOptions): Promise<CommandFinished>;
   /** Resolves once the command has started, with its handle. `runtime: 'aws.lambda'` rejects. */
@@ -283,48 +297,52 @@ export interface Sandbox extends Readonly<SandboxMetadata>, AsyncDisposable {
    * compute while suspended. A command in progress rejects. Safe to call more than once. `runtime: 'aws.lambda'`
    * rejects.
    */
-  suspend(): Promise<SandboxMetadata>;
+  suspend(): Promise<SandboxMetadata<R>>;
   /**
    * Resumes its VM, and resolves once it's running. A request to a suspended VM resumes it too, so this is for being
    * ready ahead of one. A sandbox from an image with no VM starts one, as a command would. `runtime: 'aws.lambda'`
    * rejects.
    */
-  resume(): Promise<SandboxMetadata>;
+  resume(): Promise<SandboxMetadata<R>>;
   /**
    * Ends everything running in this sandbox, including a command in progress, and everything a `Sandbox.get` of it
    * started. Safe to call more than once. The next command starts it again. `runtime: 'aws.lambda'` rejects for now.
    */
-  stop(): Promise<SandboxMetadata>;
+  stop(): Promise<SandboxMetadata<R>>;
   /**
    * Stops it, then removes it and what rowdy made for it: on `aws.microvm` its image, role, zip and log group, and on
    * `aws.lambda` its function, role and log group. Its command output goes with its log group. The images it was
    * copied from stay, for other sandboxes. Safe to call more than once. Resolves to its metadata, `deleted`.
    */
-  delete(): Promise<SandboxMetadata>;
+  delete(): Promise<SandboxMetadata<R>>;
   /** Its metadata as AWS says now, which its own fields then say too. */
-  refresh(): Promise<SandboxMetadata>;
+  refresh(): Promise<SandboxMetadata<R>>;
 }
 
 /**
  * A sandbox on its way. Await it for the sandbox, or call its methods now: each waits for the sandbox, and a failed
  * create is each call's error.
  */
-export interface SandboxPromise
-  extends Promise<Sandbox>,
-    Omit<Sandbox, keyof SandboxMetadata | typeof Symbol.asyncDispose> {}
+export interface SandboxPromise<R extends string = Runtime>
+  extends Promise<Sandbox<R>>,
+    Omit<Sandbox<R>, keyof SandboxMetadata | typeof Symbol.asyncDispose> {}
 
-export interface SandboxFactory {
+/** `O` is what `create` takes: `SandboxOptions` for rowdy's runtimes, `CustomSandboxOptions<R>` for another. */
+export interface SandboxFactory<
+  R extends string = Runtime,
+  O = [R] extends [Runtime] ? SandboxOptions : CustomSandboxOptions<R>,
+> {
   /** Starts a new sandbox. */
-  create(options?: SandboxOptions): SandboxPromise;
+  create(options?: O): SandboxPromise<R>;
   /** Connects to a sandbox that is already running. */
-  get(lookup: SandboxLookup): Promise<Sandbox>;
+  get(lookup: SandboxLookup<R>): Promise<Sandbox<R>>;
   /** The sandboxes in this account and region. */
-  list(options?: SandboxListOptions): Promise<SandboxList>;
+  list(options?: SandboxListOptions<R>): Promise<SandboxList<R>>;
   /**
    * Deletes a sandbox, as its own `delete` does, and resolves to its metadata, or to undefined when there was none.
    * Refuses one whose `meta` doesn't have every entry given.
    */
-  delete(lookup: SandboxLookup): Promise<SandboxMetadata | undefined>;
+  delete(lookup: SandboxLookup<R>): Promise<SandboxMetadata<R> | undefined>;
 }
 
 export const Sandbox: SandboxFactory = {

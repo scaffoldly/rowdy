@@ -28,6 +28,7 @@ import {
   connectable,
   EMPTY,
   filter,
+  mergeAll,
   finalize,
   defaultIfEmpty,
   defer,
@@ -193,7 +194,10 @@ export class SandboxImpl implements Sandbox {
             switchMap(() => throwError(() => signal.reason))
           ),
           defer(() =>
-            sandbox.compute.create({ image, name, timeout, memory, env, meta, layersFrom, wait: options?.wait ?? true })
+            sandbox.compute.create(
+              { image, name, timeout, memory, env, meta, layersFrom, wait: options?.wait ?? true },
+              signal
+            )
           ).pipe(
             switchMap(() => sandbox.compute.status()),
             map((metadata) => {
@@ -264,7 +268,9 @@ export class SandboxImpl implements Sandbox {
               iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
                 switchMap(() => throwError(() => signal.reason))
               ),
-              defer(() => sandbox.compute.attach(name, meta)).pipe(
+              defer(() => sandbox.compute.attach(name, meta, signal)).pipe(
+                // This runtime has none by that name.
+                filter((attached) => attached !== undefined),
                 switchMap(() => sandbox.compute.status()),
                 map((metadata) => {
                   sandbox.metadata = metadata;
@@ -333,7 +339,8 @@ export class SandboxImpl implements Sandbox {
               switchMap(() => throwError(() => signal.reason))
             )
           : NEVER,
-        merge(...runtimes.map((each) => RUNTIMES[each].list(credentials, log))).pipe(
+        merge(...runtimes.map((each) => defer(() => RUNTIMES[each].list(credentials, log, signal)))).pipe(
+          mergeAll(),
           // A value that isn't a string, like an undefined one, matches no sandbox.
           filter((found) =>
             Object.entries(meta).every(([key, value]) => typeof value === 'string' && found.meta[key] === value)
@@ -428,12 +435,17 @@ export class SandboxImpl implements Sandbox {
     const params = typeof command === 'string' ? { cmd: command, args, ...options } : command;
     // The sandbox's signal covers its commands too.
     const signal = params.signal ? AbortSignal.any([params.signal, this.environment.signal]) : this.environment.signal;
-    const exec$ = this.compute.exec({
-      apiVersion: 'rowdy.run/v1alpha1',
-      kind: 'Exec',
-      spec: { cmd: params.cmd, args: params.args, cwd: params.cwd, env: params.env, detached: params.detached },
-      status: undefined,
-    });
+    const exec$ = defer(() =>
+      this.compute.exec(
+        {
+          apiVersion: 'rowdy.run/v1alpha1',
+          kind: 'Exec',
+          spec: { cmd: params.cmd, args: params.args, cwd: params.cwd, env: params.env, detached: params.detached },
+          status: undefined,
+        },
+        signal
+      )
+    );
     const written = tap<ExecFrame>(({ stream, payload }) => {
       if (stream === EXEC_STREAM.STDOUT) params.stdout?.write(payload);
       if (stream === EXEC_STREAM.STDERR) params.stderr?.write(payload);
@@ -446,15 +458,36 @@ export class SandboxImpl implements Sandbox {
       // Followed until the command exits or the signal lets go, whoever awaits the handle.
       const following$ = connectable(
         exec$.pipe(
-          switchMap((exec) => merge(of(exec), exec.frames.pipe(written, ignoreElements()))),
+          switchMap((exec) => merge(of(exec), from(exec.frames).pipe(written, ignoreElements()))),
           takeUntil(fromEvent(signal, 'abort'))
         ),
         { connector: () => new ReplaySubject<Exec>(1), resetOnDisconnect: false }
       );
       following$.connect();
-      return firstValueFrom(race(aborted$, following$)).catch((error) => {
-        throw humanize(error);
-      });
+      return firstValueFrom(race(aborted$, following$)).then(
+        // Its wait() resolves once the output it wrote has reached stdout and stderr too, and says the command's own
+        // result whether or not they took it.
+        (exec): Command => {
+          const { wait } = exec;
+          return Object.assign(exec, {
+            wait: () =>
+              lastValueFrom(
+                following$.pipe(
+                  ignoreElements(),
+                  catchError(() => EMPTY),
+                  defaultIfEmpty(undefined)
+                )
+              )
+                .then(() => wait.call(exec))
+                .catch((error) => {
+                  throw humanize(error);
+                }),
+          });
+        },
+        (error) => {
+          throw humanize(error);
+        }
+      );
     }
 
     return lastValueFrom(
@@ -471,7 +504,7 @@ export class SandboxImpl implements Sandbox {
               concatWith(NEVER)
             )
           : NEVER,
-        exec$.pipe(switchMap((exec) => merge(exec.frames.pipe(written, ignoreElements()), from(exec.wait()))))
+        exec$.pipe(switchMap((exec) => merge(from(exec.frames).pipe(written, ignoreElements()), from(exec.wait()))))
       )
     ).catch((error) => {
       throw humanize(error);
@@ -531,9 +564,7 @@ export class SandboxImpl implements Sandbox {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    return lastValueFrom(
-      this.compute.readFile(cwd ? posix.resolve(cwd, path) : path, { offset, length }, signal)
-    ).catch((error) => {
+    return this.compute.readFile(cwd ? posix.resolve(cwd, path) : path, { offset, length }, signal).catch((error) => {
       throw humanize(error);
     });
   }
@@ -550,7 +581,7 @@ export class SandboxImpl implements Sandbox {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    await lastValueFrom(this.compute.mkDir(path, signal)).catch((error) => {
+    await this.compute.mkDir(path, signal).catch((error) => {
       throw humanize(error);
     });
   }
@@ -572,7 +603,7 @@ export class SandboxImpl implements Sandbox {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    return lastValueFrom(this.compute.url(port, options?.expiresIn ?? 60, signal)).catch((error) => {
+    return this.compute.url(port, options?.expiresIn ?? 60, signal).catch((error) => {
       throw humanize(error);
     });
   }
@@ -596,7 +627,7 @@ export class SandboxImpl implements Sandbox {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    return lastValueFrom(this.compute.output(cmdId, { ...options, signal })).catch((error) => {
+    return this.compute.output(cmdId, { ...options, signal }).catch((error) => {
       throw humanize(error);
     });
   }
@@ -607,7 +638,7 @@ export class SandboxImpl implements Sandbox {
   })
   async stop(): Promise<SandboxMetadata> {
     return lastValueFrom(
-      this.compute.stop().pipe(
+      defer(() => this.compute.stop()).pipe(
         switchMap(() => this.compute.status()),
         tap((metadata) => (this.metadata = metadata))
       )
@@ -622,7 +653,7 @@ export class SandboxImpl implements Sandbox {
   })
   async suspend(): Promise<SandboxMetadata> {
     return lastValueFrom(
-      this.compute.suspend().pipe(
+      defer(() => this.compute.suspend()).pipe(
         switchMap(() => this.compute.status()),
         tap((metadata) => (this.metadata = metadata))
       )
@@ -637,7 +668,7 @@ export class SandboxImpl implements Sandbox {
   })
   async resume(): Promise<SandboxMetadata> {
     return lastValueFrom(
-      this.compute.resume().pipe(
+      defer(() => this.compute.resume()).pipe(
         switchMap(() => this.compute.status()),
         tap((metadata) => (this.metadata = metadata))
       )
@@ -651,9 +682,11 @@ export class SandboxImpl implements Sandbox {
     result: ({ status }: SandboxMetadata) => ({ 'rowdy.sandbox.status': status }),
   })
   async refresh(): Promise<SandboxMetadata> {
-    return lastValueFrom(this.compute.status().pipe(tap((metadata) => (this.metadata = metadata)))).catch((error) => {
-      throw humanize(error);
-    });
+    return lastValueFrom(defer(() => this.compute.status()).pipe(tap((metadata) => (this.metadata = metadata)))).catch(
+      (error) => {
+        throw humanize(error);
+      }
+    );
   }
 
   // Nothing is left running where it can't stop.
@@ -707,7 +740,7 @@ export class SandboxImpl implements Sandbox {
   })
   async delete(): Promise<SandboxMetadata> {
     return lastValueFrom(
-      this.compute.delete().pipe(
+      defer(() => this.compute.delete()).pipe(
         map(() => {
           const { name, runtime, meta } = this.metadata;
           this.metadata = { name, runtime, meta, status: 'deleted' };
@@ -724,10 +757,7 @@ export class SandboxImpl implements Sandbox {
     if (this.compute.stoppable) {
       this.environment.signal.addEventListener(
         'abort',
-        () =>
-          void lastValueFrom(this.compute.stop()).catch((error) =>
-            this.environment.log.warn('Sandbox Stop Failed', { error })
-          ),
+        () => void this.compute.stop().catch((error) => this.environment.log.warn('Sandbox Stop Failed', { error })),
         { once: true }
       );
     }
@@ -736,7 +766,8 @@ export class SandboxImpl implements Sandbox {
 
   // Ctrl+C would otherwise end this process and leave the VM running, and billing, until its timeout.
   private interrupted(): void {
-    lastValueFrom(this.compute.stop())
+    this.compute
+      .stop()
       .catch((error) => this.environment.log.warn('Sandbox Stop Failed', { error }))
       .finally(() => {
         // A host with its own handler decides how it exits.
