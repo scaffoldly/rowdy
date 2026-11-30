@@ -121,12 +121,26 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
 
   static readonly env = {};
 
-  static compute(environment: SandboxEnvironment): MicrovmCompute {
-    return new MicrovmCompute(environment);
+  static async create(
+    spec: ComputeSpec,
+    environment: SandboxEnvironment,
+    signal: AbortSignal
+  ): Promise<MicrovmCompute> {
+    return new MicrovmCompute(environment).create(spec, signal);
+  }
+
+  static async attach(
+    name: string,
+    meta: Record<string, string> | undefined,
+    environment: SandboxEnvironment,
+    signal: AbortSignal
+  ): Promise<MicrovmCompute | undefined> {
+    return new MicrovmCompute(environment).attach(name, meta, signal);
   }
 
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.microvm' }) })
-  static async list({ credentials, log, signal }: SandboxEnvironment): Promise<SandboxMetadata[]> {
+  static async list(environment: SandboxEnvironment): Promise<MicrovmCompute[]> {
+    const { credentials, log, signal } = environment;
     // One ListTags per image, so a busy host is throttled: adaptive retries slow down until AWS lets them through.
     const microvms = new LambdaMicrovmsClient({ credentials, retryMode: 'adaptive', maxAttempts: 8 });
     const s3 = new S3Client({ credentials });
@@ -160,12 +174,15 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
       switchMap(([vms, images, records]) =>
         merge(
           from(records).pipe(
-            map((record): SandboxMetadata => {
+            map((record) => {
               const live = vms.find(
                 ({ microvmId, state }) => microvmId === record.microvmId && state && !DEAD.includes(state)
               );
               const startedAt = new Date(record.startedAt);
-              return {
+              // As listed: its VM, by its record.
+              const compute = new MicrovmCompute(environment);
+              compute.record = record;
+              compute.snapshot = {
                 name: record.microvmId,
                 runtime: 'aws.microvm',
                 meta: record.meta,
@@ -173,6 +190,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
                 startedAt: live ? startedAt : undefined,
                 expiresAt: live ? new Date(startedAt.getTime() + LIFETIME * 1000) : undefined,
               };
+              return compute;
             })
           ),
           from(images).pipe(
@@ -183,11 +201,14 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
                 from(microvms.send(new ListTagsCommand({ Resource: imageArn }))).pipe(
                   // An image of the account's own, not a sandbox, has no compute tag.
                   filter(({ Tags }) => Tags?.[COMPUTE_TAG] === 'microvm'),
-                  map(({ Tags }): SandboxMetadata => {
+                  map(({ Tags }) => {
                     const [live] = vms.filter(
                       ({ imageArn: arn, state }) => arn === imageArn && state && !DEAD.includes(state)
                     );
-                    return {
+                    // As listed: its image, by its ARN.
+                    const compute = new MicrovmCompute(environment);
+                    compute.image.withArn(imageArn!);
+                    compute.snapshot = {
                       name: name!,
                       runtime: 'aws.microvm',
                       meta: Object.fromEntries(
@@ -207,6 +228,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
                       startedAt: live?.startedAt,
                       expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
                     };
+                    return compute;
                   })
                 ),
               concurrency()
@@ -255,6 +277,8 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
 
   // Set for a sandbox started from a prebuilt image, which is its VM rather than an image of its own.
   private record?: PrebuiltRecord;
+  // What it was when last asked.
+  private snapshot?: SandboxMetadata;
 
   // What rowdy makes for the sandbox, apart from its running VMs.
   private image = new MicrovmImage(this.environment);
@@ -268,6 +292,34 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
 
   override get log(): Logger {
     return this.environment.log.child(this);
+  }
+
+  get name(): string {
+    return this.snapshot?.name ?? this.sandboxId;
+  }
+
+  get runtime(): 'aws.microvm' {
+    return 'aws.microvm';
+  }
+
+  get meta(): Record<string, string> {
+    return this.snapshot?.meta ?? {};
+  }
+
+  get status(): SandboxMetadata['status'] {
+    return this.snapshot?.status ?? 'pending';
+  }
+
+  get reason(): string | undefined {
+    return this.snapshot?.reason;
+  }
+
+  get startedAt(): Date | undefined {
+    return this.snapshot?.startedAt;
+  }
+
+  get expiresAt(): Date | undefined {
+    return this.snapshot?.expiresAt;
   }
 
   // The image's ARN has the account in it, so only its name leaves rowdy.
@@ -802,7 +854,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
     );
   }
 
-  async status(): Promise<SandboxMetadata> {
+  async metadata(): Promise<SandboxMetadata> {
     // Its image was built before it started.
     if (this.record) {
       const { microvmId: microvmIdentifier } = this.record;
@@ -823,7 +875,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
             };
           })
         )
-      );
+      ).then((metadata) => (this.snapshot = metadata));
     }
     const imageIdentifier = this.imageArn;
     return lastValueFrom(
@@ -865,7 +917,7 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
           }
         )
       )
-    );
+    ).then((metadata) => (this.snapshot = metadata));
   }
 
   async delete(): Promise<this> {
@@ -875,7 +927,10 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
       return lastValueFrom(
         defer(() => this.stop()).pipe(
           switchMap(() => this.s3.send(new DeleteObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))),
-          map(() => this)
+          map(() => {
+            this.snapshot = { name: this.name, runtime: 'aws.microvm', meta: this.meta, status: 'deleted' };
+            return this;
+          })
         )
       );
     }
@@ -883,7 +938,10 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
       defer(() => this.stop()).pipe(
         switchMap(() => this.image.delete()),
         last(),
-        map(() => this)
+        map(() => {
+          this.snapshot = { name: this.name, runtime: 'aws.microvm', meta: this.meta, status: 'deleted' };
+          return this;
+        })
       )
     );
   }

@@ -1,7 +1,7 @@
 import type { Writable } from 'stream';
 import type { Exec, ExecFinished, ExecOutput, ExecOutputOptions } from '../api/types';
 import type { CdkInstrumentationOptions, CdkOptions } from '../log';
-import type { SANDBOX_MEMORY, SandboxRuntime } from './internal/compute';
+import type { ByName, Passed, SANDBOX_MEMORY, SandboxRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
@@ -35,17 +35,13 @@ export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions
    * Only their layers go in, not their config. Different layers are a different sandbox.
    */
   layersFrom?: string[];
-  /**
-   * Milliseconds between checks on a build, a starting microVM or a stopping one, each a request to AWS. Defaults to
-   * 5000 for a build or a start, and 250 for a stop. Only `aws.microvm` polls.
-   */
+  /** Milliseconds between the runtime's checks on a build, a start or a stop. */
   pollInterval?: number;
   /** Aborts the sandbox's work in progress, including its creation, and stops it if it can `stop`. */
   signal?: AbortSignal;
   /**
-   * Whether `create` resolves only once the sandbox can run a command. Defaults to true. With false, an `aws.microvm`
-   * sandbox resolves as soon as AWS is building its image: `refresh()` says when it's ready, and a command before then
-   * rejects. `aws.lambda` always waits.
+   * Whether `create` resolves only once the sandbox can run a command. Defaults to true. With false, it can resolve once
+   * its build has started: `refresh()` says when it's ready, and a command before then rejects.
    */
   wait?: boolean;
   /**
@@ -97,10 +93,10 @@ export { Exec } from '../api/types';
 export type Runtime = keyof Runtimes;
 
 /**
- * A sandbox as AWS said it was last: each of `Sandbox.list`'s results, what `refresh()`, `stop()`, `suspend()` and
- * `resume()` resolve to, and what a sandbox's own fields say until the next of them.
+ * A sandbox as its runtime said it was last: what a sandbox's own fields say, until `refresh()` or a call that changes it.
+ * `T` is its times: `Date`s, or ISO strings as JSON says them, which `Sandbox.get` by its `name` turns back into a sandbox.
  */
-export interface SandboxMetadata<R extends string = Runtime> {
+export interface SandboxMetadata<R extends string = Runtime, T extends Date | string = Date> {
   /**
    * What `Sandbox.get` and `Sandbox.delete` take: `sandbox-{name}-{suffix}`, from `create`'s `name`, the same as its function's
    * or its image's. A sandbox started from a prebuilt image is its VM, and has the VM's id, `microvm-…`.
@@ -120,9 +116,9 @@ export interface SandboxMetadata<R extends string = Runtime> {
   /** Why the build failed, as AWS says. */
   reason?: string;
   /** When the microVM that's up started. */
-  startedAt?: Date;
+  startedAt?: T;
   /** When AWS ends the microVM that's up, 8 hours after it started, suspended or not. */
-  expiresAt?: Date;
+  expiresAt?: T;
 }
 
 export interface SandboxListOptions<R extends string = Runtime> extends RowdyOptions {
@@ -134,18 +130,18 @@ export interface SandboxListOptions<R extends string = Runtime> extends RowdyOpt
   signal?: AbortSignal;
 }
 
-/** One page of `Sandbox.list`'s results. */
+/** One page of `Sandbox.list`'s results: each a sandbox, as `get` gives, its fields as the listing said. */
 export interface SandboxPage<R extends string = Runtime> {
-  sandboxes: SandboxMetadata<R>[];
+  sandboxes: Sandbox<R>[];
   /** `next` is null on the last page. */
   pagination: { count: number; next: string | null };
 }
 
 /** What `Sandbox.list` resolves to: its first page, and each sandbox on every page, once. */
 export type SandboxList<R extends string = Runtime> = SandboxPage<R> &
-  AsyncIterable<SandboxMetadata<R>> & {
+  AsyncIterable<Sandbox<R>> & {
     pages(): AsyncIterable<SandboxPage<R>>;
-    toArray(): Promise<SandboxMetadata<R>[]>;
+    toArray(): Promise<Sandbox<R>[]>;
   };
 
 export interface SandboxLookup<R extends string = Runtime>
@@ -169,7 +165,7 @@ export interface RunCommandParams {
   /** Receives the command's stderr as it is written. */
   stderr?: Writable;
   detached?: false;
-  /** Kills the command and rejects. On `runtime: 'aws.lambda'` only the waiting stops: it runs on until it exits or times out. */
+  /** Kills the command and rejects. */
   signal?: AbortSignal;
 }
 
@@ -184,7 +180,7 @@ export interface DetachedRunCommandParams extends Omit<RunCommandParams, 'detach
 }
 
 export interface RunCommandOptions {
-  /** Kills the command and rejects. On `runtime: 'aws.lambda'` only the waiting stops: it runs on until it exits or times out. */
+  /** Kills the command and rejects. */
   signal?: AbortSignal;
 }
 
@@ -241,7 +237,7 @@ export type CommandOutputOptions = ExecOutputOptions;
 export interface Sandbox<R extends string = Runtime> extends Readonly<SandboxMetadata<R>>, AsyncDisposable {
   /** Resolves when the command exits, whatever its exit code; rejects only if it could not run. */
   runCommand(cmd: string, args?: string[], options?: RunCommandOptions): Promise<CommandFinished>;
-  /** Resolves once the command has started, with its handle. `runtime: 'aws.lambda'` rejects. */
+  /** Resolves once the command has started, with its handle. */
   runCommand(params: DetachedRunCommandParams): Promise<Command>;
   /**
    * Resolves when the command exits, whatever its exit code; rejects only if it could not run. On a sandbox that can
@@ -253,18 +249,15 @@ export interface Sandbox<R extends string = Runtime> extends Readonly<SandboxMet
    * running command: about 10 seconds on `runtime: 'aws.microvm'` and 30 on `aws.lambda`.
    */
   output(cmdId: string, options?: CommandOutputOptions): Promise<CommandOutput>;
-  /** Writes each file, in order, replacing what was there. `runtime: 'aws.lambda'` rejects for now. */
+  /** Writes each file, in order, replacing what was there. */
   writeFiles(files: WriteFile[], options?: FileOptions): Promise<void>;
-  /**
-   * Resolves to null when the file does not exist, and to no bytes from past its end. `runtime: 'aws.lambda'` rejects
-   * for now.
-   */
+  /** Resolves to null when the file does not exist, and to no bytes from past its end. */
   readFileToBuffer(file: ReadFile, options?: FileOptions): Promise<Buffer | null>;
-  /** Makes a directory and its parents, and is fine if it's there. `runtime: 'aws.lambda'` rejects for now. */
+  /** Makes a directory and its parents, and is fine if it's there. */
   mkDir(path: string, options?: FileOptions): Promise<void>;
   /**
    * The sandbox's endpoint for `port`, with a token that reaches that port and no other. A server in the sandbox must
-   * listen on it. Starts the VM if it isn't running, and resumes it if it's suspended. `runtime: 'aws.lambda'` rejects.
+   * listen on it. Starts the VM if it isn't running, and resumes it if it's suspended.
    *
    * Without `port`, it's rowdy's own port, and its token can run any command and read or write any file in the
    * sandbox until it expires. Keep that one in the process that asked for it.
@@ -279,29 +272,33 @@ export interface Sandbox<R extends string = Runtime> extends Readonly<SandboxMet
   url(port?: number, options?: UrlOptions): Promise<SandboxUrl>;
   /**
    * Suspends its VM, keeping memory, files and running processes, and resolves once it's suspended. It isn't billed for
-   * compute while suspended. A command in progress rejects. Safe to call more than once. `runtime: 'aws.lambda'`
-   * rejects.
+   * compute while suspended. A command in progress rejects. Safe to call more than once. Resolves to this sandbox, its
+   * fields as its runtime says now.
    */
-  suspend(): Promise<SandboxMetadata<R>>;
+  suspend(): Promise<Sandbox<R>>;
   /**
    * Resumes its VM, and resolves once it's running. A request to a suspended VM resumes it too, so this is for being
-   * ready ahead of one. A sandbox from an image with no VM starts one, as a command would. `runtime: 'aws.lambda'`
-   * rejects.
+   * ready ahead of one. A sandbox from an image with no VM starts one, as a command would. Resolves to this sandbox,
+   * its fields as its runtime says now.
    */
-  resume(): Promise<SandboxMetadata<R>>;
+  resume(): Promise<Sandbox<R>>;
   /**
    * Ends everything running in this sandbox, including a command in progress, and everything a `Sandbox.get` of it
-   * started. Safe to call more than once. The next command starts it again. `runtime: 'aws.lambda'` rejects for now.
+   * started. Safe to call more than once. The next command starts it again. Resolves to this sandbox, its fields as its
+   * runtime says now.
    */
-  stop(): Promise<SandboxMetadata<R>>;
+  stop(): Promise<Sandbox<R>>;
   /**
    * Stops it, then removes it and what rowdy made for it: on `aws.microvm` its image, role, zip and log group, and on
    * `aws.lambda` its function, role and log group. Its command output goes with its log group. The images it was
-   * copied from stay, for other sandboxes. Safe to call more than once. Resolves to its metadata, `deleted`.
+   * copied from stay, for other sandboxes. Safe to call more than once. Resolves to this sandbox, its `status`
+   * `deleted`.
    */
-  delete(): Promise<SandboxMetadata<R>>;
-  /** Its metadata as AWS says now, which its own fields then say too. */
-  refresh(): Promise<SandboxMetadata<R>>;
+  delete(): Promise<Sandbox<R>>;
+  /** Resolves to this sandbox, its fields as its runtime says now. */
+  refresh(): Promise<Sandbox<R>>;
+  /** What JSON says of it, and `JSON.parse` gives back: its fields, as last asked, with its times as ISO strings. */
+  toJSON(): SandboxMetadata<R, string>;
 }
 
 /**
@@ -310,14 +307,7 @@ export interface Sandbox<R extends string = Runtime> extends Readonly<SandboxMet
  */
 export interface SandboxPromise<R extends string = Runtime>
   extends Promise<Sandbox<R>>,
-    Omit<Sandbox<R>, keyof SandboxMetadata | typeof Symbol.asyncDispose> {}
-
-/** One of `M`'s runtimes by name, with what that runtime adds. */
-type ByName<M, T extends { runtime?: unknown }> = {
-  [N in keyof M & string]: Omit<T, 'runtime'> & { runtime?: N } & M[N];
-}[keyof M & string];
-/** A runtime of the caller's own, passed itself, with what it adds. */
-type Passed<T, N extends string, X> = Omit<T, 'runtime'> & { runtime: SandboxRuntime<N, X> } & X;
+    Omit<Sandbox<R>, keyof SandboxMetadata | 'toJSON' | typeof Symbol.asyncDispose> {}
 
 /**
  * Sandboxes on the runtimes in `M`, by name, each with what it adds, and on a runtime of the caller's own, passed itself
@@ -337,26 +327,17 @@ export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
     options?: ByName<M, SandboxListOptions<N>> | Passed<SandboxListOptions<N>, N, X>
   ): Promise<SandboxList<N>>;
   /**
-   * Deletes a sandbox, as its own `delete` does, and resolves to its metadata, or to undefined when there was none.
+   * Deletes a sandbox, as its own `delete` does, and resolves to it, or to undefined when there was none.
    * Refuses one whose `meta` doesn't have every entry given.
    */
   delete<N extends string = keyof M & string, X extends object = M[keyof M]>(
     lookup: ByName<M, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
-  ): Promise<SandboxMetadata<N> | undefined>;
+  ): Promise<Sandbox<N> | undefined>;
 }
 
-// One body serves a name and a runtime passed itself: its sandbox's runtime is N either way.
 export const Sandbox: SandboxFactory<Runtimes> = {
-  create: <N extends string>(options?: SandboxOptions<string> & object) => {
-    const created: SandboxPromise<string> = SandboxImpl.create(options);
-    return created as SandboxPromise<N>;
-  },
-  get: async <N extends string>(lookup: SandboxLookup<string> & object) => {
-    const found: Sandbox<string> = await SandboxImpl.get(lookup);
-    return found as Sandbox<N>;
-  },
-  list: <N extends string>(options?: SandboxListOptions<string> & object) =>
-    SandboxImpl.list(options) as Promise<SandboxList<N>>,
-  delete: <N extends string>(lookup: SandboxLookup<string> & object) =>
-    SandboxImpl.delete(lookup) as Promise<SandboxMetadata<N> | undefined>,
+  create: (options) => SandboxImpl.create(options),
+  get: (lookup) => SandboxImpl.get(lookup),
+  list: (options) => SandboxImpl.list(options),
+  delete: (lookup) => SandboxImpl.delete(lookup),
 };

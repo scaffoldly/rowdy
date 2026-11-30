@@ -346,7 +346,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       const { compute } = setup({ ...stored(), GetMicrovmCommand: () => vm });
       await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-      expect(await compute.status()).toMatchObject({ name: MICROVM_ID, status });
+      expect(await compute.metadata()).toMatchObject({ name: MICROVM_ID, status });
     });
 
     it("can't resume once its VM has ended", async () => {

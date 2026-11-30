@@ -1070,7 +1070,7 @@ describe('aws microvm compute', () => {
     });
 
     describe('status', () => {
-      const status = (compute: MicrovmCompute) => compute.status();
+      const status = (compute: MicrovmCompute) => compute.metadata();
 
       it.each([
         [{ state: 'CREATING' }, { status: 'pending' }],
