@@ -1,7 +1,7 @@
 import type { Writable } from 'stream';
 import type { Exec, ExecFinished, ExecOutput, ExecOutputOptions } from '../api/types';
 import type { CdkInstrumentationOptions, CdkOptions } from '../log';
-import type { MICROVM_MEMORY } from './internal/compute';
+import type { SANDBOX_MEMORY, SandboxRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
@@ -14,8 +14,10 @@ export type RowdyOptions = CdkOptions;
 /** What `RowdyInstrumentation.create` takes: `RowdyOptions`, and the name and version its traces are named for. */
 export type RowdyInstrumentationOptions = CdkInstrumentationOptions;
 
-/** What every runtime's options take. */
-export interface BaseSandboxOptions extends RowdyOptions {
+/** What `create` takes on every runtime. What one runtime adds is its entry in `Runtimes`, or its own `X`. */
+export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions {
+  /** Where the sandbox runs: `aws.microvm`, the default, `aws.lambda`, or a runtime of the caller's own, passed itself. */
+  runtime?: R | SandboxRuntime<R, object>;
   /** The container image to run. Defaults to `scaffoldly/sandbox`. */
   image?: string;
   /**
@@ -46,9 +48,24 @@ export interface BaseSandboxOptions extends RowdyOptions {
    * rejects. `aws.lambda` always waits.
    */
   wait?: boolean;
+  /**
+   * Milliseconds, in whole seconds. On `aws.microvm`, without traffic to the VM before it suspends, 1000 to 28800000:
+   * a suspended VM resumes on its next request, until 8 hours after it started, when AWS ends it either way. On
+   * `aws.lambda`, until the sandbox stops, 1000 to 900000.
+   */
+  timeout?: number;
+  /** Memory in megabytes. `aws.lambda` takes up to 8192. */
+  memory?: (typeof SANDBOX_MEMORY)[number];
+  /**
+   * Environment variables for every command; a command's own `env` overrides them. At most 50 on `aws.microvm`. On
+   * `aws.lambda`, `HOME` defaults to `/tmp`, the only writable path, and the `XDG_*` base directories to their usual
+   * places under it.
+   */
+  env?: Record<string, string>;
 }
 
-export interface AwsSandboxOptions {
+/** What rowdy's AWS runtimes add. */
+export interface AwsOptions {
   /**
    * What the sandbox's AWS clients act as, such as `fromWebToken(...)` from `@aws-sdk/credential-providers`. Asked for
    * once, when the sandbox is made, shared by all of them, and again halfway to their `expiration`. Defaults to the
@@ -57,47 +74,11 @@ export interface AwsSandboxOptions {
   credentials?: () => Promise<AwsCredentials>;
 }
 
-export interface LambdaSandboxOptions extends BaseSandboxOptions, AwsSandboxOptions {
-  /** Where the sandbox runs. */
-  runtime: 'aws.lambda';
-  /** Milliseconds until the sandbox stops: whole seconds, 1000 to 900000. */
-  timeout?: number;
-  /** Memory in megabytes: a whole number, 128 to 10240. */
-  memory?: number;
-  /**
-   * Environment variables for every command; a command's own `env` overrides them. `HOME` defaults to `/tmp`, the
-   * only writable path, and the `XDG_*` base directories to their usual places under it.
-   */
-  env?: Record<string, string>;
-}
-
-export interface MicrovmSandboxOptions extends BaseSandboxOptions, AwsSandboxOptions {
-  /** Where the sandbox runs. Defaults to `aws.microvm`. */
-  runtime?: 'aws.microvm';
-  /**
-   * Milliseconds without traffic to the VM before it suspends: whole seconds, 1000 to 28800000. A suspended VM resumes
-   * on its next request, until 8 hours after it started, when AWS ends it either way.
-   */
-  timeout?: number;
-  /** Baseline memory in megabytes. */
-  memory?: (typeof MICROVM_MEMORY)[number];
-  /** Environment variables for every command, at most 50; a command's own `env` overrides them. */
-  env?: Record<string, string>;
-}
-
-export type SandboxOptions = LambdaSandboxOptions | MicrovmSandboxOptions;
-
-/** A runtime of the caller's own, typed like rowdy's: `SandboxFactory<R>` takes these. */
-export interface CustomSandboxOptions<R extends string> extends BaseSandboxOptions {
-  /** Where the sandbox runs. */
-  runtime: R;
-  /** Milliseconds, as the runtime takes them. */
-  timeout?: number;
-  /** Memory in megabytes. */
-  memory?: number;
-  /** Environment variables for every command; a command's own `env` overrides them. */
-  env?: Record<string, string>;
-}
+/** rowdy's runtimes, and what each adds to `SandboxOptions`. */
+export type Runtimes = {
+  'aws.microvm': AwsOptions;
+  'aws.lambda': AwsOptions;
+};
 
 export type { AwsCredentials } from '../aws/credentials';
 /**
@@ -106,9 +87,14 @@ export type { AwsCredentials } from '../aws/credentials';
  */
 export { RowdyInstrumentation };
 export * from './core';
+export type { ComputeSpec, RuntimeContext, RuntimeLog, SandboxCompute, SandboxRuntime } from './internal/compute';
+export type { ExecSpec } from '../routes';
+export type { ExecFinished, ExecFrame, ExecOutput, ExecOutputOptions } from '../api/types';
+/** A command's handle: `Exec.create` builds one from its frames, for a runtime's `exec`. */
+export { Exec } from '../api/types';
 
 /** Where a sandbox runs: rowdy's own runtimes. Each type below takes another as `R`, defaulting to these. */
-export type Runtime = 'aws.lambda' | 'aws.microvm';
+export type Runtime = keyof Runtimes;
 
 /**
  * A sandbox as AWS said it was last: each of `Sandbox.list`'s results, what `refresh()`, `stop()`, `suspend()` and
@@ -139,10 +125,9 @@ export interface SandboxMetadata<R extends string = Runtime> {
   expiresAt?: Date;
 }
 
-export interface SandboxListOptions<R extends string = Runtime>
-  extends Pick<SandboxOptions, 'credentials' | keyof RowdyOptions> {
-  /** Only sandboxes on this runtime. Defaults to every runtime. */
-  runtime?: R;
+export interface SandboxListOptions<R extends string = Runtime> extends RowdyOptions {
+  /** Only sandboxes on this runtime. Defaults to every one of rowdy's. */
+  runtime?: R | SandboxRuntime<R, object>;
   /** Only sandboxes whose `meta` has every one of these. */
   meta?: Record<string, string>;
   /** Aborts the listing. */
@@ -164,13 +149,13 @@ export type SandboxList<R extends string = Runtime> = SandboxPage<R> &
   };
 
 export interface SandboxLookup<R extends string = Runtime>
-  extends Pick<SandboxOptions, keyof RowdyOptions | 'pollInterval' | 'credentials' | 'signal'> {
+  extends Pick<SandboxOptions<R>, keyof RowdyOptions | 'pollInterval' | 'signal'> {
   /** The sandbox's `name`. */
   name: string;
   /** Refuses a sandbox whose `meta` doesn't have every one of these. */
   meta?: Record<string, string>;
-  /** Looks only on this runtime. Defaults to every runtime. */
-  runtime?: R;
+  /** Looks only on this runtime. Defaults to every one of rowdy's. */
+  runtime?: R | SandboxRuntime<R, object>;
 }
 
 export interface RunCommandParams {
@@ -327,27 +312,51 @@ export interface SandboxPromise<R extends string = Runtime>
   extends Promise<Sandbox<R>>,
     Omit<Sandbox<R>, keyof SandboxMetadata | typeof Symbol.asyncDispose> {}
 
-/** `O` is what `create` takes: `SandboxOptions` for rowdy's runtimes, `CustomSandboxOptions<R>` for another. */
-export interface SandboxFactory<
-  R extends string = Runtime,
-  O = [R] extends [Runtime] ? SandboxOptions : CustomSandboxOptions<R>,
-> {
+/** One of `M`'s runtimes by name, with what that runtime adds. */
+type ByName<M, T extends { runtime?: unknown }> = {
+  [N in keyof M & string]: Omit<T, 'runtime'> & { runtime?: N } & M[N];
+}[keyof M & string];
+/** A runtime of the caller's own, passed itself, with what it adds. */
+type Passed<T, N extends string, X> = Omit<T, 'runtime'> & { runtime: SandboxRuntime<N, X> } & X;
+
+/**
+ * Sandboxes on the runtimes in `M`, by name, each with what it adds, and on a runtime of the caller's own, passed itself
+ * as `runtime`: its name `N` and what it adds, `X`, are inferred from it.
+ */
+export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
   /** Starts a new sandbox. */
-  create(options?: O): SandboxPromise<R>;
+  create<N extends string = keyof M & string, X extends object = M[keyof M]>(
+    options?: ByName<M, SandboxOptions<N>> | Passed<SandboxOptions<N>, N, X>
+  ): SandboxPromise<N>;
   /** Connects to a sandbox that is already running. */
-  get(lookup: SandboxLookup<R>): Promise<Sandbox<R>>;
+  get<N extends string = keyof M & string, X extends object = M[keyof M]>(
+    lookup: ByName<M, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
+  ): Promise<Sandbox<N>>;
   /** The sandboxes in this account and region. */
-  list(options?: SandboxListOptions<R>): Promise<SandboxList<R>>;
+  list<N extends string = keyof M & string, X extends object = M[keyof M]>(
+    options?: ByName<M, SandboxListOptions<N>> | Passed<SandboxListOptions<N>, N, X>
+  ): Promise<SandboxList<N>>;
   /**
    * Deletes a sandbox, as its own `delete` does, and resolves to its metadata, or to undefined when there was none.
    * Refuses one whose `meta` doesn't have every entry given.
    */
-  delete(lookup: SandboxLookup<R>): Promise<SandboxMetadata<R> | undefined>;
+  delete<N extends string = keyof M & string, X extends object = M[keyof M]>(
+    lookup: ByName<M, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
+  ): Promise<SandboxMetadata<N> | undefined>;
 }
 
-export const Sandbox: SandboxFactory = {
-  create: (options) => SandboxImpl.create(options),
-  get: (lookup) => SandboxImpl.get(lookup),
-  list: (options) => SandboxImpl.list(options),
-  delete: (lookup) => SandboxImpl.delete(lookup),
+// One body serves a name and a runtime passed itself: its sandbox's runtime is N either way.
+export const Sandbox: SandboxFactory<Runtimes> = {
+  create: <N extends string>(options?: SandboxOptions<string> & object) => {
+    const created: SandboxPromise<string> = SandboxImpl.create(options);
+    return created as SandboxPromise<N>;
+  },
+  get: async <N extends string>(lookup: SandboxLookup<string> & object) => {
+    const found: Sandbox<string> = await SandboxImpl.get(lookup);
+    return found as Sandbox<N>;
+  },
+  list: <N extends string>(options?: SandboxListOptions<string> & object) =>
+    SandboxImpl.list(options) as Promise<SandboxList<N>>,
+  delete: <N extends string>(lookup: SandboxLookup<string> & object) =>
+    SandboxImpl.delete(lookup) as Promise<SandboxMetadata<N> | undefined>,
 };

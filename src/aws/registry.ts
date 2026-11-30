@@ -8,7 +8,7 @@ import {
 } from '@aws-sdk/client-ecr';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import type { Environment } from '../environment';
-import type { AwsSandboxOptions } from '../sandbox';
+import type { AwsOptions } from '../sandbox';
 import type { Logger } from '../log';
 import { AwsClientLogger } from './logger';
 
@@ -21,7 +21,7 @@ export class AwsRegistry extends AwsClientLogger implements IRegistryApi {
   constructor(
     private enviornment:
       | (Pick<Environment, 'log' | 'registry'> & {
-          credentials?: AwsSandboxOptions['credentials'];
+          credentials?: AwsOptions['credentials'];
         })
       | undefined,
     private base: Logger

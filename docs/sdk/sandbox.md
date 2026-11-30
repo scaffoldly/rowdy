@@ -521,7 +521,7 @@ Cloudflare Worker that only describes sandboxes or their errors:
 | `SandboxError`    | What rowdy rejects with when calling again won't help. `describeError` gives it `remedy: none`.       |
 | `OUT_OF_REQUESTS` | Matches the error a host's cap on outgoing requests gives.                                            |
 | `DEFAULTS`        | `image`, `timeout` and `memory` when the options don't set them.                                      |
-| `MICROVM_MEMORY`  | The `memory` sizes `aws.microvm` takes.                                                               |
+| `SANDBOX_MEMORY`  | The `memory` sizes a sandbox takes, on every runtime. `aws.lambda` takes up to 8192.                  |
 | `HOOKS_PORT`      | rowdy's own port in a microVM, 32768. A `url()` token for it can run any command: never hand one out. |
 
 `@scaffoldly/rowdy/sandbox` exports these too.
