@@ -1,3 +1,4 @@
+import type { AnyMethod } from './method';
 import type { Subscribable } from 'rxjs';
 
 /** What `@Trace` logs of a call in place of its arguments and its result. */
@@ -35,8 +36,6 @@ export const redactResult = (redactor: Redactor | undefined, value: unknown): un
   }
 };
 
-type Method<This, Args extends unknown[], R> = (this: This, ...args: Args) => R;
-
 /**
  * What `@Trace`, on the method or its class, logs and records of a call: `result` in place of what
  * it returns, a Promise's value or each emission of an Observable, and `args` in place of its
@@ -47,10 +46,11 @@ export const Redact =
   <V = unknown, Args extends unknown[] = never[]>(
     redactor: ((value: V) => unknown) | { args?: (...args: Args) => unknown[]; result?: (value: V) => unknown }
   ) =>
-  <This, A extends unknown[], R extends V | PromiseLike<V> | Subscribable<V>>(
-    value: Method<This, A, R>,
-    _context: ClassMethodDecoratorContext<This, Method<This, A, R>>
-  ): Method<This, A, R> => {
+  // The method goes back as its own type, M: a generic one keeps its type parameters.
+  <T, M extends AnyMethod<T, V | PromiseLike<V> | Subscribable<V>>>(
+    value: M,
+    _context: ClassMethodDecoratorContext<T, M>
+  ): M => {
     REDACTORS.set(value, (typeof redactor === 'function' ? { result: redactor } : redactor) as Redactor);
     return value;
   };

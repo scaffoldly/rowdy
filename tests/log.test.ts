@@ -1923,6 +1923,71 @@ describe('Logger', () => {
         );
       });
 
+      describe('on generic methods', () => {
+        interface Options<R extends string> extends CdkOptions {
+          runtime?: R;
+        }
+
+        // As rowdy's SandboxPromiseImpl<R>: a thenable carrying the method's type parameter.
+        class Handle<R extends string> implements PromiseLike<{ runtime: R }> {
+          constructor(readonly runtime: R) {}
+
+          then<A = { runtime: R }, B = never>(
+            onfulfilled?: ((value: { runtime: R }) => A | PromiseLike<A>) | null,
+            onrejected?: ((reason: unknown) => B | PromiseLike<B>) | null
+          ): PromiseLike<A | B> {
+            return Promise.resolve({ runtime: this.runtime }).then(onfulfilled, onrejected);
+          }
+        }
+
+        @Trace
+        class Generic {
+          constructor(readonly name: string) {}
+
+          @Trace((options?: Options<string>) => options)
+          @Attributes({
+            args: (options?: Options<string>) => ({ 'generic.runtime': options?.runtime }),
+            result: ({ runtime }: { runtime: string }) => ({ 'generic.result': runtime }),
+          })
+          static create<R extends string = 'lambda'>(options?: Options<R>): Handle<R> {
+            return new Handle((options?.runtime ?? 'lambda') as R);
+          }
+
+          @Trace
+          static named<R extends string>(runtime: R): R {
+            return runtime;
+          }
+
+          @Redact((value: string) => value.length)
+          @Attributes({ self: (self: Generic) => ({ 'generic.name': self.name }) })
+          async echo<T extends string>(value: T): Promise<T> {
+            return value;
+          }
+
+          // A generic method traced by the class-level @Trace alone.
+          async same<T>(value: T): Promise<T> {
+            return value;
+          }
+        }
+
+        it('keeps their type parameters, and traces them', async () => {
+          const handle: Handle<'microvm'> = Generic.create({ runtime: 'microvm' });
+          const resolved: { runtime: 'microvm' } = await handle;
+          const named: 'x' = Generic.named('x');
+          const echoed: 'hi' = await new Generic('g').echo('hi');
+          const same: number = await new Generic('g').same(1);
+          expect([resolved.runtime, named, echoed, same]).toEqual(['microvm', 'x', 'hi', 1]);
+          const span = (name: string): Record<string, unknown> => finished().find((s) => s.name === name)!.attributes;
+          expect(span('Generic.create')).toEqual(
+            expect.objectContaining({ 'generic.runtime': 'microvm', 'generic.result': 'microvm' })
+          );
+          expect(span('Generic.echo')['generic.name']).toBe('g');
+          expect(finished().map((s) => s.name)).toEqual(
+            expect.arrayContaining(['Generic.create', 'Generic.named', 'Generic.echo', 'Generic.same'])
+          );
+        });
+      });
+
       describe('poll', () => {
         const states = (...seq: string[]): Observable<string> => {
           let i = 0;

@@ -1,3 +1,4 @@
+import type { AnyMethod } from './method';
 import type { AttributeValue, Span } from '@opentelemetry/api';
 import { EMPTY, from, Observable, of, type Subscribable, type Unsubscribable } from 'rxjs';
 import type { Tracker } from './tracker';
@@ -155,8 +156,6 @@ export const follow = ({ span, isOpen, hold, own }: Annotated, values: Record<st
   }
 };
 
-type Method<This, Args extends unknown[], R> = (this: This, ...args: Args) => R;
-
 // On a @Trace wrapper, the method it wraps.
 const WRAPPED = Symbol.for('@scaffoldly/rowdy-cdk/trace.traced');
 
@@ -204,10 +203,11 @@ export const Attributes =
     args,
     result,
   }: AttributesOf<This, Args, V>) =>
-  <T extends This, A extends unknown[], R extends V | PromiseLike<V> | Subscribable<V>>(
-    value: Method<T, A, R>,
-    context: ClassMethodDecoratorContext<T, Method<T, A, R>>
-  ): Method<T, A, R> => {
+  // The method goes back as its own type, M: a generic one keeps its type parameters.
+  <T extends This, M extends AnyMethod<T, V | PromiseLike<V> | Subscribable<V>>>(
+    value: M,
+    context: ClassMethodDecoratorContext<T, M>
+  ): M => {
     add(
       value,
       {

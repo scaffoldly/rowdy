@@ -1,3 +1,4 @@
+import type { AnyMethod } from './method';
 import { context as otel } from '@opentelemetry/api';
 import type { CdkOptions } from '../../cdk';
 import { CdkInstrumentation } from '../../otel';
@@ -11,10 +12,8 @@ import { redactorOf } from './redact';
 import { startRun, type Call } from './run';
 
 type Method<This, Args extends unknown[], R> = (this: This, ...args: Args) => R;
-type Decorator = <This, Args extends unknown[], R>(
-  value: Method<This, Args, R>,
-  context: ClassMethodDecoratorContext<This, Method<This, Args, R>>
-) => Method<This, Args, R>;
+// What it decorates goes back as its own type, M: a generic method keeps its type parameters.
+type Decorator = <T, M extends AnyMethod<T>>(value: M, context: ClassMethodDecoratorContext<T, M>) => M;
 
 /** A traced call's options, given to the one CdkInstrumentation before it runs. */
 type OptionsOf = (self: unknown, args: unknown[]) => CdkOptions | undefined;
@@ -63,7 +62,8 @@ export const decorate =
       // The method it wraps, which @Attributes checks for one of its own.
       { [TRACED]: value }
     );
-    return wrapper;
+    // In the method's place, so as its type.
+    return wrapper as unknown as typeof value;
   };
 
 const isDecoratorContext = (value: unknown): value is ClassMethodDecoratorContext | ClassDecoratorContext =>
@@ -108,10 +108,7 @@ export const Trace: {
   // Any class: one with a private or protected constructor is not newable from outside it.
   (value: { prototype: object }, context: ClassDecoratorContext<never>): void;
   /** `@Trace`. */
-  <This, Args extends unknown[], R>(
-    value: Method<This, Args, R>,
-    context: ClassMethodDecoratorContext<This, Method<This, Args, R>>
-  ): Method<This, Args, R>;
+  <T, M extends AnyMethod<T>>(value: M, context: ClassMethodDecoratorContext<T, M>): M;
   /** `@Trace()`, the same. */
   (): Decorator;
   /**
@@ -121,10 +118,10 @@ export const Trace: {
    */
   <This, Args extends unknown[]>(
     options: (this: This, ...args: Args) => CdkOptions | undefined
-  ): <T extends This, R>(
-    value: Method<T, Args, R>,
-    context: ClassMethodDecoratorContext<T, Method<T, Args, R>>
-  ) => Method<T, Args, R>;
+  ): <T extends This, M extends (this: T, ...args: Args) => unknown>(
+    value: M,
+    context: ClassMethodDecoratorContext<T, M>
+  ) => M;
 } = ((
   first?: Method<unknown, unknown[], unknown>,
   second?: ClassMethodDecoratorContext | ClassDecoratorContext
