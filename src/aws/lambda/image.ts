@@ -4,7 +4,7 @@ import { Logger } from '../../log';
 import { fromEvent, lastValueFrom, takeUntil } from 'rxjs';
 import type { Rowdy } from '../../api';
 import type { Environment } from '../../environment';
-import type { AwsSandboxOptions } from '../../sandbox';
+import type { AwsOptions } from '../../sandbox';
 import { PullImageOptions, TPulledImage } from '../../api/types';
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
@@ -18,7 +18,7 @@ export class LambdaImageService implements ILambdaImageService {
   constructor(
     private environment: Pick<Environment, 'log' | 'signal' | 'name' | 'version'> & {
       rowdy: Pick<Rowdy, 'images'>;
-      credentials?: AwsSandboxOptions['credentials'];
+      credentials?: AwsOptions['credentials'];
     }
   ) {}
 
@@ -27,7 +27,7 @@ export class LambdaImageService implements ILambdaImageService {
   }
 
   /** What its AWS clients act as, or undefined for the AWS SDK's own chain. */
-  get credentials(): AwsSandboxOptions['credentials'] {
+  get credentials(): AwsOptions['credentials'] {
     return this.environment.credentials;
   }
 

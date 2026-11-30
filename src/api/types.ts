@@ -1,6 +1,7 @@
 import { AxiosInstance } from 'axios';
 import { Logger } from '../log';
-import { MonoTypeOperatorFunction, Observable } from 'rxjs';
+import { from, MonoTypeOperatorFunction, Observable } from 'rxjs';
+import { execOf } from '../aws/exec';
 import type { Environment } from '../environment';
 
 export type ApiVersion = 'rowdy.run/v1alpha1';
@@ -32,6 +33,19 @@ export interface Exec {
   // TODO: kill
   // kill(signal?: NodeJS.Signals): Promise<void>;
 }
+
+export const Exec = {
+  /**
+   * A command's handle over its frames, which it reads from now until they end: what a runtime's `exec` resolves to.
+   * Each frame's `stream` is one of `EXEC_STREAM`'s, and the last is an `EXIT`, whose payload is `{"code": number}`.
+   */
+  create: (cmdId: string, frames: AsyncIterable<ExecFrame>): Exec => {
+    let handle: Exec | undefined;
+    // The handle's frames and wait() carry an error; this subscription only follows them.
+    execOf(() => cmdId, from(frames)).subscribe({ next: (exec) => (handle = exec), error: () => undefined });
+    return handle!;
+  },
+};
 
 export interface ExecFinished extends Exec {
   readonly exitCode: number;

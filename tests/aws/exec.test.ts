@@ -91,6 +91,39 @@ describe('execOf', () => {
   });
 });
 
+describe('Exec.create', () => {
+  it("builds a command's handle from its frames", async () => {
+    const exec = Exec.create(
+      'c-9',
+      (async function* () {
+        yield out('hello');
+        yield err('oops');
+        yield { stream: EXEC_STREAM.EXIT, payload: Buffer.from('{"code":2}') };
+      })()
+    );
+
+    const done = await exec.wait();
+
+    expect(exec.cmdId).toBe('c-9');
+    expect(done.exitCode).toBe(2);
+    await expect(done.stdout()).resolves.toBe('hello');
+    await expect(done.stderr()).resolves.toBe('oops');
+    expect(await lastValueFrom(from(exec.frames).pipe(toArray()))).toHaveLength(3);
+  });
+
+  it("fails its wait() with the frames' own error", async () => {
+    const exec = Exec.create(
+      'c-9',
+      (async function* () {
+        yield out('hello');
+        throw new Error('gone');
+      })()
+    );
+
+    await expect(exec.wait()).rejects.toThrow('gone');
+  });
+});
+
 describe('execOutput', () => {
   const GROUP = 'arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda-microvms/sandbox';
   const locator = { logStreamNamePrefix: '2026/11/07[1.0]mvm-1', exec: 'cmd-1' };

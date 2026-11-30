@@ -32,7 +32,7 @@ import {
 import { Exec, ExecFinished, ExecFrame, ExecOutput, ExecOutputOptions } from '../api/types';
 import { EXEC_LOG, EXEC_STREAM } from '../proxy/frames';
 import type { ShellExit } from '../proxy/shell';
-import type { AwsSandboxOptions } from '../sandbox';
+import type { AwsOptions } from '../sandbox';
 import { SandboxError } from '../sandbox/internal/compute';
 
 /** The most of each stream a command's handle keeps, in bytes. A command can print for as long as it runs. */
@@ -292,7 +292,7 @@ export const execOutput = (
   logGroup: string,
   { logStreamNamePrefix, exec }: { logStreamNamePrefix: string; exec: string },
   { cursor, stream, timeout, signal }: ExecOutputOptions = {},
-  credentials?: AwsSandboxOptions['credentials']
+  credentials?: AwsOptions['credentials']
 ): Observable<ExecOutput> =>
   defer(() => {
     const filterPattern = `"${EXEC_LOG.key}" "${exec}"`;

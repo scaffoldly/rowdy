@@ -80,6 +80,11 @@ module.exports = [
           message:
             "A Logger without a sink writes wherever the process says, not where the sandbox's host asked. Take the caller's Logger, or its child().",
         },
+        {
+          selector: ":matches(TSAsExpression, TSTypeAssertion)[typeAnnotation.type='TSNeverKeyword']",
+          message:
+            "A cast to never fits every type, so it checks nothing. Type the value so it fits, or say what's refused with @ts-expect-error.",
+        },
       ],
       'prettier/prettier': 'error',
     },

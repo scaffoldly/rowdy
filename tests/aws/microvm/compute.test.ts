@@ -616,7 +616,7 @@ describe('aws microvm compute', () => {
 
   describe('exec', () => {
     const STARTED = new Date('2026-11-06T12:00:00Z');
-    const EVENT = { apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec: { cmd: 'echo', args: ['hi'] } } as never;
+    const EVENT = { cmd: 'echo', args: ['hi'] };
     const CMD = 'cmd-1';
 
     const frame = (stream: number, payload: string): Buffer => execFrame(stream, Buffer.from(payload));
@@ -1045,7 +1045,7 @@ describe('aws microvm compute', () => {
       expect(fetch).toHaveBeenCalledWith(`https://vm.example${EXEC_PATH}`, {
         method: 'POST',
         headers: { 'X-aws-proxy-auth': 'token', 'X-aws-proxy-port': `${HOOKS_PORT}` },
-        body: JSON.stringify(EVENT),
+        body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec: EVENT }),
         signal: expect.any(AbortSignal),
       });
     });

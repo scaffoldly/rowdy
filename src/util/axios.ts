@@ -12,7 +12,7 @@ import { parse } from 'auth-header';
 import { Logger } from '../log';
 import { HttpHeaders } from '../proxy/headers';
 import { headers as awsHeaders } from '../aws/headers';
-import type { AwsSandboxOptions } from '../sandbox';
+import type { AwsOptions } from '../sandbox';
 
 const headers = async (
   log: Logger,
@@ -21,7 +21,7 @@ const headers = async (
   realm: URL,
   service: string,
   authorization?: string,
-  credentials?: AwsSandboxOptions['credentials']
+  credentials?: AwsOptions['credentials']
 ): Promise<HttpHeaders> => {
   // Dealing with AWS www-authenticate not being standard, apparently...
   if (service.endsWith('.amazonaws.com')) {
@@ -58,7 +58,7 @@ type Authenticator = {
 export function authenticator(
   axios: AxiosInstance,
   log: Logger,
-  credentials?: AwsSandboxOptions['credentials']
+  credentials?: AwsOptions['credentials']
 ): Authenticator {
   const preRequest = async (config: AxiosConfig): Promise<AxiosConfig> => {
     return config;

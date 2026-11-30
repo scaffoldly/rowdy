@@ -33,7 +33,7 @@ import { LambdaPipeline } from './aws/lambda';
 import { MicrovmPipeline } from './aws/microvm';
 import { MicrovmImage } from './aws/microvm/index';
 import { SandboxEnvironment } from './sandbox/internal/environment';
-import { DEFAULTS, MICROVM_MEMORY } from './sandbox/internal/compute';
+import { DEFAULTS, SANDBOX_MEMORY } from './sandbox/internal/compute';
 import packageJson from '../package.json';
 import { ABORT } from './abort';
 import { Rowdy } from './api';
@@ -476,7 +476,7 @@ export class Environment implements ILoggable {
                         .option('memory', {
                           describe: 'Memory in megabytes, as a sandbox asks for it',
                           type: 'number',
-                          choices: MICROVM_MEMORY,
+                          choices: SANDBOX_MEMORY,
                           default: DEFAULTS.memory,
                         })
                         .option('dockerfile', {

@@ -1,7 +1,7 @@
 import { HttpHeaders } from '../proxy/headers';
 import { Logger } from '../log';
 import { ECRClient, GetAuthorizationTokenCommand } from '@aws-sdk/client-ecr';
-import type { AwsSandboxOptions } from '../sandbox';
+import type { AwsOptions } from '../sandbox';
 
 export const headers = async (
   log: Logger,
@@ -9,7 +9,7 @@ export const headers = async (
   // eslint-disable-next-line @typescript-eslint/no-restricted-types
   realm: URL,
   service: string,
-  credentials?: AwsSandboxOptions['credentials']
+  credentials?: AwsOptions['credentials']
 ): Promise<HttpHeaders> => {
   if (service === 'ecr.amazonaws.com') {
     const region = realm.hostname.split('.')[3]!;

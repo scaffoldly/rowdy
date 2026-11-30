@@ -1,10 +1,10 @@
 import type { Sandbox, SandboxPromise } from '..';
 import type { SandboxImpl } from './sandbox';
 
-export class SandboxPromiseImpl implements SandboxPromise, Promise<SandboxImpl> {
+export class SandboxPromiseImpl<R extends string = string> implements SandboxPromise<R>, Promise<SandboxImpl<R>> {
   readonly [Symbol.toStringTag] = 'SandboxPromise';
 
-  constructor(private created: Promise<SandboxImpl>) {
+  constructor(private created: Promise<SandboxImpl<R>>) {
     // Its methods can be called later, so a failed create isn't an unhandled rejection meanwhile. Awaiting it, or a
     // call, still rejects.
     this.created.catch(() => {});
@@ -13,22 +13,23 @@ export class SandboxPromiseImpl implements SandboxPromise, Promise<SandboxImpl> 
   // The sandbox's own methods, each once it's there. A failed create is each call's error.
   readonly runCommand = ((...args: unknown[]) =>
     this.created.then((sandbox) =>
-      (sandbox.runCommand as (...args: unknown[]) => ReturnType<Sandbox['runCommand']>)(...args)
-    )) as Sandbox['runCommand'];
-  readonly output: Sandbox['output'] = (...args) => this.created.then((sandbox) => sandbox.output(...args));
-  readonly writeFiles: Sandbox['writeFiles'] = (...args) => this.created.then((sandbox) => sandbox.writeFiles(...args));
-  readonly readFileToBuffer: Sandbox['readFileToBuffer'] = (...args) =>
+      (sandbox.runCommand as (...args: unknown[]) => ReturnType<Sandbox<R>['runCommand']>)(...args)
+    )) as Sandbox<R>['runCommand'];
+  readonly output: Sandbox<R>['output'] = (...args) => this.created.then((sandbox) => sandbox.output(...args));
+  readonly writeFiles: Sandbox<R>['writeFiles'] = (...args) =>
+    this.created.then((sandbox) => sandbox.writeFiles(...args));
+  readonly readFileToBuffer: Sandbox<R>['readFileToBuffer'] = (...args) =>
     this.created.then((sandbox) => sandbox.readFileToBuffer(...args));
-  readonly mkDir: Sandbox['mkDir'] = (...args) => this.created.then((sandbox) => sandbox.mkDir(...args));
-  readonly url: Sandbox['url'] = (...args) => this.created.then((sandbox) => sandbox.url(...args));
-  readonly refresh: Sandbox['refresh'] = () => this.created.then((sandbox) => sandbox.refresh());
-  readonly stop: Sandbox['stop'] = () => this.created.then((sandbox) => sandbox.stop());
-  readonly suspend: Sandbox['suspend'] = () => this.created.then((sandbox) => sandbox.suspend());
-  readonly resume: Sandbox['resume'] = () => this.created.then((sandbox) => sandbox.resume());
-  readonly delete: Sandbox['delete'] = () => this.created.then((sandbox) => sandbox.delete());
+  readonly mkDir: Sandbox<R>['mkDir'] = (...args) => this.created.then((sandbox) => sandbox.mkDir(...args));
+  readonly url: Sandbox<R>['url'] = (...args) => this.created.then((sandbox) => sandbox.url(...args));
+  readonly refresh: Sandbox<R>['refresh'] = () => this.created.then((sandbox) => sandbox.refresh());
+  readonly stop: Sandbox<R>['stop'] = () => this.created.then((sandbox) => sandbox.stop());
+  readonly suspend: Sandbox<R>['suspend'] = () => this.created.then((sandbox) => sandbox.suspend());
+  readonly resume: Sandbox<R>['resume'] = () => this.created.then((sandbox) => sandbox.resume());
+  readonly delete: Sandbox<R>['delete'] = () => this.created.then((sandbox) => sandbox.delete());
 
-  then<Fulfilled = SandboxImpl, Rejected = never>(
-    onfulfilled?: ((value: SandboxImpl) => Fulfilled | PromiseLike<Fulfilled>) | null,
+  then<Fulfilled = SandboxImpl<R>, Rejected = never>(
+    onfulfilled?: ((value: SandboxImpl<R>) => Fulfilled | PromiseLike<Fulfilled>) | null,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onrejected?: ((reason: any) => Rejected | PromiseLike<Rejected>) | null
   ): Promise<Fulfilled | Rejected> {
@@ -38,11 +39,11 @@ export class SandboxPromiseImpl implements SandboxPromise, Promise<SandboxImpl> 
   catch<Rejected = never>(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onrejected?: ((reason: any) => Rejected | PromiseLike<Rejected>) | null
-  ): Promise<SandboxImpl | Rejected> {
+  ): Promise<SandboxImpl<R> | Rejected> {
     return this.created.catch(onrejected);
   }
 
-  finally(onfinally?: (() => void) | null): Promise<SandboxImpl> {
+  finally(onfinally?: (() => void) | null): Promise<SandboxImpl<R>> {
     return this.created.finally(onfinally);
   }
 }

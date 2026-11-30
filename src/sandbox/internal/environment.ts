@@ -3,7 +3,7 @@ import packageJson from '../../../package.json';
 import { ImageApi } from '../../api/image';
 import type { IApi, IImageApi } from '../../api/types';
 import { CdkInstrumentation, Logger, type CdkOptions } from '../../log';
-import type { AwsSandboxOptions } from '..';
+import type { AwsOptions } from '..';
 import { authenticator, RowdyHttp } from '../../util/axios';
 
 /**
@@ -23,7 +23,7 @@ export class SandboxEnvironment implements IApi {
   /** Milliseconds between checks on AWS, or undefined for each check's own default. */
   readonly pollInterval: number | undefined;
   /** What its AWS clients act as, or undefined for the AWS SDK's own chain. */
-  readonly credentials: AwsSandboxOptions['credentials'];
+  readonly credentials: AwsOptions['credentials'];
 
   constructor({
     signal,
@@ -34,7 +34,7 @@ export class SandboxEnvironment implements IApi {
   }: Pick<CdkOptions, 'loggerProvider' | 'logLevel'> & {
     signal?: AbortSignal;
     pollInterval?: number;
-    credentials?: AwsSandboxOptions['credentials'];
+    credentials?: AwsOptions['credentials'];
   } = {}) {
     // Where @Trace's lines go, so a sandbox's own go there too: a loggerProvider given now or before, 'stderr' and null
     // resolved, at logLevel.
