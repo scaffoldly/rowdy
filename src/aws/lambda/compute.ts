@@ -67,12 +67,22 @@ export class LambdaCompute implements SandboxCompute {
     });
   }
 
-  static compute(environment: SandboxEnvironment): LambdaCompute {
-    return new LambdaCompute(environment);
+  static async create(spec: ComputeSpec, environment: SandboxEnvironment, signal: AbortSignal): Promise<LambdaCompute> {
+    return new LambdaCompute(environment).create(spec, signal);
+  }
+
+  static async attach(
+    name: string,
+    meta: Record<string, string> | undefined,
+    environment: SandboxEnvironment,
+    signal: AbortSignal
+  ): Promise<LambdaCompute | undefined> {
+    return new LambdaCompute(environment).attach(name, meta, signal);
   }
 
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.lambda' }) })
-  static async list({ credentials, signal }: SandboxEnvironment): Promise<SandboxMetadata[]> {
+  static async list(environment: SandboxEnvironment): Promise<LambdaCompute[]> {
+    const { credentials, signal } = environment;
     const lambda = new LambdaClient({ credentials });
     const listed$ = from(paginateListFunctions({ client: lambda }, {})).pipe(
       concatMap(({ Functions = [] }) => Functions),
@@ -81,8 +91,11 @@ export class LambdaCompute implements SandboxCompute {
       mergeMap(
         ({ FunctionArn, FunctionName, State }) =>
           from(lambda.send(new ListTagsCommand({ Resource: FunctionArn }))).pipe(
-            map(
-              ({ Tags }): SandboxMetadata => ({
+            map(({ Tags }) => {
+              // As listed: its function is found by its ARN when it's first used.
+              const compute = new LambdaCompute(environment);
+              compute.functionArn = FunctionArn;
+              compute.snapshot = {
                 name: FunctionName!,
                 runtime: 'aws.lambda',
                 status: State === 'Failed' ? 'failed' : State === 'Pending' ? 'pending' : 'running',
@@ -91,8 +104,9 @@ export class LambdaCompute implements SandboxCompute {
                     .filter(([key]) => key.startsWith(META_TAG))
                     .map(([key, value]) => [key.slice(META_TAG.length), value])
                 ),
-              })
-            )
+              };
+              return compute;
+            })
           ),
         concurrency()
       ),
@@ -117,6 +131,8 @@ export class LambdaCompute implements SandboxCompute {
 
   private credentials: AwsOptions['credentials'];
   private functionArn?: string;
+  // What it was when last asked.
+  private snapshot?: SandboxMetadata;
 
   constructor(environment: SandboxEnvironment) {
     const { log, signal, name, version, credentials } = environment;
@@ -132,8 +148,40 @@ export class LambdaCompute implements SandboxCompute {
           )
       ),
       tap((lambda) => (this.lambda = lambda)),
+      // A listed sandbox's function, found once.
+      switchMap((lambda) =>
+        this.functionArn && !lambda.State.FunctionArn ? lambda.withArn(this.functionArn) : of(lambda)
+      ),
       shareReplay(1)
     );
+  }
+
+  get name(): string {
+    return this.snapshot?.name ?? this.sandboxId;
+  }
+
+  get runtime(): 'aws.lambda' {
+    return 'aws.lambda';
+  }
+
+  get meta(): Record<string, string> {
+    return this.snapshot?.meta ?? {};
+  }
+
+  get status(): SandboxMetadata['status'] {
+    return this.snapshot?.status ?? 'pending';
+  }
+
+  get reason(): string | undefined {
+    return this.snapshot?.reason;
+  }
+
+  get startedAt(): Date | undefined {
+    return this.snapshot?.startedAt;
+  }
+
+  get expiresAt(): Date | undefined {
+    return this.snapshot?.expiresAt;
   }
 
   // The function's ARN has the account in it, so only its name leaves rowdy.
@@ -275,7 +323,7 @@ export class LambdaCompute implements SandboxCompute {
     throw new SandboxError('resume is not implemented on runtime aws.lambda');
   }
 
-  async status(): Promise<SandboxMetadata> {
+  async metadata(): Promise<SandboxMetadata> {
     const status$ = this.lambda$.pipe(
       map((lambda): SandboxMetadata => {
         const { Configuration, Tags } = lambda.Status;
@@ -293,7 +341,7 @@ export class LambdaCompute implements SandboxCompute {
         };
       })
     );
-    return lastValueFrom(status$);
+    return lastValueFrom(status$).then((metadata) => (this.snapshot = metadata));
   }
 
   async delete(): Promise<this> {
@@ -302,7 +350,10 @@ export class LambdaCompute implements SandboxCompute {
         // Deleted already, by this handle.
         switchMap((lambda) => (lambda.State.FunctionArn ? lambda.delete() : of(lambda))),
         last(),
-        map(() => this)
+        map(() => {
+          this.snapshot = { name: this.name, runtime: 'aws.lambda', meta: this.meta, status: 'deleted' };
+          return this;
+        })
       )
     );
   }

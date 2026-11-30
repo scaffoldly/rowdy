@@ -27,19 +27,13 @@ export type ComputeSpec = {
   wait: boolean;
 };
 
-/** One sandbox on a runtime: what a runtime's `compute` makes. */
-export interface SandboxCompute<R extends string = Runtime> {
-  /** Set once `create` or `attach` has resolved. */
-  readonly sandboxId: string;
+/**
+ * One sandbox on a runtime: what its runtime's `create`, `attach` and `list` resolve to. Its fields say what it was when
+ * last asked, and `metadata()` asks again.
+ */
+export interface SandboxCompute<R extends string = Runtime> extends Readonly<SandboxMetadata<R>> {
   /** Whether `stop` works here, so an interrupt can use it. */
   readonly stoppable: boolean;
-  /** Resolves when the sandbox is ready for a command. `signal` aborts the creation, and rejects with its reason. */
-  create(spec: ComputeSpec, signal: AbortSignal): Promise<this>;
-  /**
-   * Resolves when a sandbox `create` made is connected, or to undefined when this runtime has none by that name: a miss
-   * isn't an error, so its trace isn't one. Refuses one whose meta doesn't have every entry given.
-   */
-  attach(sandboxId: string, meta: Record<string, string> | undefined, signal: AbortSignal): Promise<this | undefined>;
   /**
    * Resolves with the command's handle once it has started. The command is followed until it exits, or until `signal`
    * aborts, which fails the handle's `frames` and `wait()`.
@@ -53,10 +47,10 @@ export interface SandboxCompute<R extends string = Runtime> {
   suspend(): Promise<this>;
   /** Resolves when its VM is running. */
   resume(): Promise<this>;
-  /** Resolves when the sandbox and what rowdy made for it are gone. Safe to call more than once. */
+  /** Resolves when the sandbox and what rowdy made for it are gone, its `status` then `deleted`. Safe to call more than once. */
   delete(): Promise<this>;
-  /** Resolves with its metadata as AWS says now. */
-  status(): Promise<SandboxMetadata<R>>;
+  /** Resolves with its metadata as its runtime says now, which its own fields then say too. */
+  metadata(): Promise<SandboxMetadata<R>>;
   /** Resolves when the file is written. */
   writeFile(path: string, content: Uint8Array, mode: number | undefined, signal: AbortSignal): Promise<void>;
   /** Resolves with the file's bytes, or null when it isn't there. */
@@ -66,6 +60,13 @@ export interface SandboxCompute<R extends string = Runtime> {
   /** Resolves with the endpoint for `port`, or the runtime's own, and a token for that port only, good for `minutes`. */
   url(port: number | undefined, minutes: number, signal: AbortSignal): Promise<SandboxUrl>;
 }
+
+/** One of `M`'s runtimes by name, with what that runtime adds. */
+export type ByName<M, T extends { runtime?: unknown }> = {
+  [N in keyof M & string]: Omit<T, 'runtime'> & { runtime?: N } & M[N];
+}[keyof M & string];
+/** A runtime of the caller's own, passed itself, with what it adds. */
+export type Passed<T, N extends string, X> = Omit<T, 'runtime'> & { runtime: SandboxRuntime<N, X> } & X;
 
 /** rowdy's log for a sandbox, at its `logLevel`, to its `loggerProvider`: a message, and attributes to go with it. */
 export type RuntimeLog = Pick<Logger, 'debug' | 'info' | 'warn' | 'error'>;
@@ -90,8 +91,18 @@ export interface SandboxRuntime<R extends string, X = AwsOptions> {
   readonly env?: Record<string, string>;
   /** Throws for a spec it can't run, before anything starts. */
   assert?(spec: Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>): void;
-  /** A compute for one sandbox, made before its `create` or `attach`. */
-  compute(context: RuntimeContext<X>): SandboxCompute<R>;
-  /** Every sandbox on this runtime. `context.signal` aborts the listing, and rejects with its reason. */
-  list(context: RuntimeContext<X>): Promise<SandboxMetadata<R>[]>;
+  /** Resolves when a new sandbox is ready for a command. `signal` aborts the creation, and rejects with its reason. */
+  create(spec: ComputeSpec, context: RuntimeContext<X>, signal: AbortSignal): Promise<SandboxCompute<R>>;
+  /**
+   * Resolves with the sandbox by that name, or undefined when this runtime has none: a miss isn't an error, so its trace
+   * isn't one. Refuses one whose meta doesn't have every entry given. It may be one this runtime already holds.
+   */
+  attach(
+    name: string,
+    meta: Record<string, string> | undefined,
+    context: RuntimeContext<X>,
+    signal: AbortSignal
+  ): Promise<SandboxCompute<R> | undefined>;
+  /** Every sandbox on this runtime, each as its fields say. `context.signal` aborts the listing. */
+  list(context: RuntimeContext<X>): Promise<SandboxCompute<R>[]>;
 }

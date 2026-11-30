@@ -3,7 +3,6 @@ import { CdkInstrumentation } from '../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
   CommandFinished,
-  ComputeSpec,
   Exec,
   SandboxFactory,
   RowdyInstrumentation,
@@ -19,6 +18,7 @@ import { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 import { InvokeWithResponseStreamResponseEvent, LambdaClient } from '@aws-sdk/client-lambda';
 import { EMPTY, from, lastValueFrom, map, NEVER, Observable, of, Subject, throwError, timer, toArray } from 'rxjs';
 import { PassThrough } from 'stream';
+import { inspect } from 'util';
 import { ROWDY_LAYERS } from '../src/api/internal/layers';
 import { IAMClient } from '@aws-sdk/client-iam';
 import { LambdaCompute } from '../src/aws/lambda/compute';
@@ -55,6 +55,8 @@ const _shapes = async (sandbox: Sandbox): Promise<void> => {
   const finished: CommandFinished = await sandbox.runCommand('echo', ['hello world']);
   const _exitCode: number = finished.exitCode;
   const _output: string = await finished.stdout();
+  // As JSON, its times are ISO strings.
+  const _started: string | undefined = sandbox.toJSON().startedAt;
 };
 
 const _options: SandboxOptions[] = [
@@ -120,7 +122,7 @@ describe('sandbox', () => {
     // Where a build is, as AWS would say for one that's done.
     [MicrovmCompute, LambdaCompute].forEach((compute) =>
       jest
-        .spyOn(compute.prototype, 'status')
+        .spyOn(compute.prototype, 'metadata')
         .mockResolvedValue({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'running' })
     );
   });
@@ -1066,7 +1068,8 @@ describe('sandbox', () => {
 
       const found = await (await Sandbox.list({ runtime: 'aws.microvm', meta: { sub: 'github:2' } })).toArray();
 
-      expect(found).toEqual([
+      expect(found).toHaveLength(1);
+      expect(found).toMatchObject([
         {
           name: RECORD.microvmId,
           runtime: 'aws.microvm',
@@ -1125,7 +1128,16 @@ describe('sandbox', () => {
       const found = await (await Sandbox.list()).toArray();
 
       expect(found).toHaveLength(2);
-      expect(found).toEqual(
+      expect(
+        found.map(({ name, runtime, meta, status, startedAt, expiresAt }) => ({
+          name,
+          runtime,
+          meta,
+          status,
+          startedAt,
+          expiresAt,
+        }))
+      ).toEqual(
         expect.arrayContaining([
           {
             name: 'box-bcdf2',
@@ -1140,6 +1152,8 @@ describe('sandbox', () => {
             runtime: 'aws.lambda',
             meta: {},
             status: 'running',
+            startedAt: undefined,
+            expiresAt: undefined,
           },
         ])
       );
@@ -1322,8 +1336,8 @@ describe('sandbox', () => {
         order.push(method);
         return Promise.resolve(this);
       });
-      jest.spyOn(MicrovmCompute.prototype, 'status').mockImplementation(() => {
-        order.push('status');
+      jest.spyOn(MicrovmCompute.prototype, 'metadata').mockImplementation(() => {
+        order.push('metadata');
         return Promise.resolve({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'suspended' });
       });
       const sandbox = await Sandbox.create();
@@ -1331,7 +1345,7 @@ describe('sandbox', () => {
 
       await expect(sandbox[method]()).resolves.toMatchObject({ name: 'box', status: 'suspended' });
       expect(sandbox.status).toBe('suspended');
-      expect(order).toEqual([method, 'status']);
+      expect(order).toEqual([method, 'metadata']);
     });
 
     it.each(['suspend', 'resume'] as const)('rejects %s on Lambda', async (method) => {
@@ -1366,32 +1380,26 @@ describe('sandbox', () => {
   });
 
   describe("a runtime of the caller's own", () => {
+    // A runtime that holds what it made, and finds and lists it there.
     const local = (): SandboxRuntime<'local.firecracker'> & { contexts: RuntimeContext[] } => {
       const contexts: RuntimeContext[] = [];
+      const made = new Map<string, SandboxCompute<'local.firecracker'>>();
+      const refused = async (): Promise<never> => {
+        throw new SandboxError('not here');
+      };
       return {
         runtime: 'local.firecracker',
         contexts,
         env: { HOME: '/root' },
-        compute: (context) => {
+        create: async ({ name, env }, context) => {
           contexts.push(context);
-          let sandboxId = '';
-          const refused = async (): Promise<never> => {
-            throw new SandboxError('not here');
-          };
           const compute: SandboxCompute<'local.firecracker'> = {
-            get sandboxId() {
-              return sandboxId;
-            },
+            name: `${name}-${env.HOME!.slice(1)}`,
+            runtime: 'local.firecracker',
+            meta: {},
+            status: 'running',
+            startedAt: new Date('2026-11-30T00:00:00Z'),
             stoppable: false,
-            create: async ({ name, env }: ComputeSpec) => {
-              sandboxId = `${name}:${env.HOME}`;
-              return compute;
-            },
-            attach: async (name) => {
-              if (name !== 'vm-1') return undefined;
-              sandboxId = name;
-              return compute;
-            },
             exec: async ({ cmd }) =>
               Exec.create(
                 'c-1',
@@ -1400,8 +1408,11 @@ describe('sandbox', () => {
                   yield { stream: EXEC_STREAM.EXIT, payload: Buffer.from('{"code":0}') };
                 })()
               ),
-            status: async () => ({ name: sandboxId, runtime: 'local.firecracker', meta: {}, status: 'running' }),
-            delete: async () => compute,
+            metadata: async () => compute,
+            delete: async () => {
+              made.delete(compute.name);
+              return Object.assign(compute, { status: 'deleted' as const });
+            },
             output: refused,
             stop: refused,
             suspend: refused,
@@ -1411,9 +1422,17 @@ describe('sandbox', () => {
             mkDir: refused,
             url: refused,
           };
+          made.set(compute.name, compute);
           return compute;
         },
-        list: async () => [{ name: 'vm-1', runtime: 'local.firecracker', meta: {}, status: 'running' }],
+        attach: async (name, _meta, context) => {
+          contexts.push(context);
+          return made.get(name);
+        },
+        list: async (context) => {
+          contexts.push(context);
+          return [...made.values()];
+        },
       };
     };
 
@@ -1425,7 +1444,7 @@ describe('sandbox', () => {
       const done = await sandbox.runCommand('ls');
 
       expect(sandbox.runtime).toBe('local.firecracker');
-      expect(sandbox.name).toMatch(/^sandbox-box-[a-z0-9]+:\/root$/);
+      expect(sandbox.name).toMatch(/^sandbox-box-[a-z0-9]+-root$/);
       expect(done.exitCode).toBe(0);
       await expect(done.stdout()).resolves.toBe('ran ls');
       expect(runtime.contexts[0]!.log).toBeInstanceOf(Logger);
@@ -1433,17 +1452,63 @@ describe('sandbox', () => {
       expect(runtime.contexts[0]!.credentials).toBe(credentials);
     });
 
+    it('says its fields as JSON, its times as ISO strings, and to util.inspect, not its environment', async () => {
+      const sandbox = await Sandbox.create({ runtime: local(), name: 'box' });
+
+      const json = JSON.parse(JSON.stringify(sandbox));
+
+      expect(json).toEqual({
+        name: sandbox.name,
+        runtime: 'local.firecracker',
+        meta: {},
+        status: 'running',
+        startedAt: '2026-11-30T00:00:00.000Z',
+      });
+      expect(sandbox.toJSON()).toEqual(json);
+      expect(inspect(sandbox)).toContain(sandbox.name);
+      expect(inspect(sandbox)).not.toContain('environment');
+    });
+
+    it('copies as its fields alone, by spread, Object.assign or structuredClone, created or listed', async () => {
+      const runtime = local();
+      const sandbox = await Sandbox.create({ runtime, name: 'box' });
+      const [listed] = (await Sandbox.list({ runtime })).sandboxes;
+      const fields = {
+        name: sandbox.name,
+        runtime: 'local.firecracker',
+        meta: {},
+        status: 'running',
+        startedAt: new Date('2026-11-30T00:00:00Z'),
+      };
+
+      for (const each of [sandbox, listed!]) {
+        expect({ ...each }).toEqual(fields);
+        expect(Object.assign({}, each)).toEqual(fields);
+        expect(structuredClone(each)).toEqual(fields);
+        expect(Object.keys(each).sort()).toEqual([
+          'expiresAt',
+          'meta',
+          'name',
+          'reason',
+          'runtime',
+          'startedAt',
+          'status',
+        ]);
+      }
+    });
+
     it('finds, lists and deletes on it, and only on it', async () => {
       const runtime = local();
       const lambda = jest.spyOn(LambdaCompute, 'list');
+      const made = await Sandbox.create({ runtime, name: 'vm' });
 
-      const found = await Sandbox.get({ name: 'vm-1', runtime });
+      const found = await Sandbox.get({ name: made.name, runtime });
       const listed = await Sandbox.list({ runtime });
-      const deleted = await Sandbox.delete({ name: 'vm-1', runtime });
+      const deleted = await Sandbox.delete({ name: made.name, runtime });
 
       expect(found.runtime).toBe('local.firecracker');
-      expect(listed.sandboxes.map(({ name }) => name)).toEqual(['vm-1']);
-      expect(deleted).toMatchObject({ name: 'vm-1', runtime: 'local.firecracker', status: 'deleted' });
+      expect(listed.sandboxes.map(({ name }) => name)).toEqual([made.name]);
+      expect(deleted).toMatchObject({ name: made.name, runtime: 'local.firecracker', status: 'deleted' });
       expect(lambda).not.toHaveBeenCalled();
     });
 
@@ -1587,7 +1652,7 @@ describe('sandbox', () => {
         return Promise.resolve(this);
       });
       const status = jest
-        .spyOn(MicrovmCompute.prototype, 'status')
+        .spyOn(MicrovmCompute.prototype, 'metadata')
         .mockResolvedValueOnce({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, status: 'pending' })
         .mockResolvedValueOnce({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, status: 'stopped' });
       const sandbox = await Sandbox.create({ runtime: 'aws.microvm', wait: false });
@@ -1700,13 +1765,13 @@ describe('sandbox', () => {
       const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda' });
       lambdaOf(sandbox).State.FunctionArn = FUNCTION_ARN;
 
-      expect(sandbox['compute'].sandboxId).toBe(FUNCTION_NAME);
+      expect((sandbox['compute'] as LambdaCompute).sandboxId).toBe(FUNCTION_NAME);
     });
 
     it('throws before a function exists', async () => {
       const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda' });
 
-      expect(() => sandbox['compute'].sandboxId).toThrow('Sandbox has no function');
+      expect(() => (sandbox['compute'] as LambdaCompute).sandboxId).toThrow('Sandbox has no function');
     });
   });
 
@@ -2028,15 +2093,15 @@ describe('sandbox', () => {
     });
 
     const sandbox = await Sandbox.create({ runtime: 'aws.lambda' });
-    await expect(sandbox.delete()).resolves.toEqual({
+    await expect(sandbox.delete()).resolves.toMatchObject({
       name: 'box',
-      runtime: 'aws.microvm',
+      runtime: 'aws.lambda',
       meta: {},
       status: 'deleted',
     });
 
     expect(sandbox.status).toBe('deleted');
-    expect((sandbox as SandboxImpl)['compute'].sandboxId).toBe('sandbox-bcdf2');
+    expect(((sandbox as SandboxImpl)['compute'] as LambdaCompute).sandboxId).toBe('sandbox-bcdf2');
   });
 
   it('deletes by lookup, refusing a sandbox the lookup is refused', async () => {
@@ -2285,7 +2350,7 @@ describe('sandbox', () => {
       });
       const sandbox = await SandboxImpl.create({ runtime: 'aws.microvm' });
       jest
-        .spyOn(MicrovmCompute.prototype, 'status')
+        .spyOn(MicrovmCompute.prototype, 'metadata')
         .mockResolvedValue({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'stopped' });
 
       await sandbox.stop();
@@ -2331,7 +2396,7 @@ describe('sandbox', () => {
       expect(sandbox.runtime).toBe('aws.lambda');
       expect(withArn).toHaveBeenCalledWith(FUNCTION_NAME);
       expect(observe).not.toHaveBeenCalled();
-      expect(sandbox['compute'].sandboxId).toBe(FUNCTION_NAME);
+      expect((sandbox['compute'] as LambdaCompute).sandboxId).toBe(FUNCTION_NAME);
     });
 
     it('finds the sandbox when the other runtime completes without one', async () => {
@@ -2488,7 +2553,7 @@ describe('credentials', () => {
   beforeEach(() =>
     [MicrovmCompute, LambdaCompute].forEach((compute) =>
       jest
-        .spyOn(compute.prototype, 'status')
+        .spyOn(compute.prototype, 'metadata')
         .mockResolvedValue({ name: 'box', runtime: 'aws.microvm', meta: {}, status: 'running' })
     )
   );
@@ -2615,7 +2680,10 @@ describe('credentials', () => {
       await expect(replayed()).resolves.toEqual(given);
     }
     expect(seen).toHaveLength(2);
-    expect(list).toHaveBeenCalledWith(expect.objectContaining({ credentials, log: expect.any(Logger) }));
+    // Shared and renewed, as create's and get's are.
+    const [listed] = list.mock.calls[0]!;
+    expect(listed.log).toBeInstanceOf(Logger);
+    await expect(listed.credentials!()).resolves.toEqual(given);
   });
 
   it("stay undefined without them, for the AWS SDK's own chain", () => {
