@@ -1,7 +1,15 @@
 import { Logger } from '@scaffoldly/rowdy';
 import { CdkInstrumentation } from '../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { CommandFinished, RowdyInstrumentation, Sandbox, SandboxOptions } from '@scaffoldly/rowdy/sandbox';
+import {
+  CommandFinished,
+  CustomSandboxOptions,
+  RowdyInstrumentation,
+  Sandbox,
+  SandboxFactory,
+  SandboxMetadata,
+  SandboxOptions,
+} from '@scaffoldly/rowdy/sandbox';
 import { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 import { InvokeWithResponseStreamResponseEvent, LambdaClient } from '@aws-sdk/client-lambda';
 import {
@@ -66,6 +74,22 @@ const _options: SandboxOptions[] = [
   // @ts-expect-error A microVM's memory is one of AWS's sizes.
   { runtime: 'aws.microvm', memory: 600 },
 ];
+
+// A runtime of the caller's own: typed by its R, and rowdy's own stay as they were.
+const _custom = async (local: SandboxFactory<'local.firecracker'>): Promise<void> => {
+  const options: Parameters<typeof local.create>[0] = { runtime: 'local.firecracker', memory: 600 };
+  const _o: CustomSandboxOptions<'local.firecracker'> | undefined = options;
+  const sandbox = await local.create(options);
+  const _runtime: 'local.firecracker' = sandbox.runtime;
+  const _stopped: SandboxMetadata<'local.firecracker'> = await sandbox.stop();
+  const _listed: 'local.firecracker' = (await local.list()).sandboxes[0]!.runtime;
+  // @ts-expect-error A custom factory takes only its own runtime.
+  await local.create({ runtime: 'aws.lambda' });
+  // @ts-expect-error rowdy's Sandbox runs only rowdy's runtimes.
+  await Sandbox.create({ runtime: 'local.firecracker' });
+  const _rowdy: SandboxFactory = Sandbox;
+  const _default: 'aws.lambda' | 'aws.microvm' = (await Sandbox.create()).runtime;
+};
 
 const missing = (): Observable<never> =>
   throwError(() => Object.assign(new Error('missing'), { name: 'ResourceNotFoundException' }));
