@@ -668,6 +668,17 @@ describe('aws microvm compute', () => {
         .finally(() => controller.abort());
     };
 
+    it('starts nothing for a signal that has already aborted', async () => {
+      const { compute, fetch } = running();
+      const controller = new AbortController();
+      controller.abort(new Error('gone'));
+
+      await expect(compute.exec(EVENT, controller.signal)).rejects.toThrow('gone');
+
+      expect(fetch).not.toHaveBeenCalled();
+      expect(compute['commands'].size).toBe(0);
+    });
+
     it('brings back stdout, stderr and the exit code', async () => {
       const { compute } = running({}, [
         frame(EXEC_STREAM.STDOUT, 'hello world\n'),

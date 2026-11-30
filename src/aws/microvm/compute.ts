@@ -478,6 +478,8 @@ export class MicrovmCompute extends AwsClientLogger implements SandboxCompute {
     args: (event: ExecSchema) => [{ ...event, spec: event.spec && { ...event.spec, env: event.spec.env && '[env]' } }],
   })
   async exec(event: ExecSchema, signal: AbortSignal): Promise<Exec> {
+    // An abort that came first sends no event, so nothing below would see it.
+    signal.throwIfAborted();
     const controller = new AbortController();
     this.commands.add(controller);
 

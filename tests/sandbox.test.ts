@@ -62,7 +62,7 @@ const _options: SandboxOptions[] = [
   { runtime: 'aws.microvm', memory: 600 },
 ];
 
-// A runtime of the caller's own: typed by its R, and rowdy's own stay as they were.
+// A runtime of the caller's own is typed by its R; rowdy's Sandbox takes only rowdy's runtimes.
 const _custom = async (local: SandboxFactory<'local.firecracker'>): Promise<void> => {
   const options: Parameters<typeof local.create>[0] = { runtime: 'local.firecracker', memory: 600 };
   const _o: CustomSandboxOptions<'local.firecracker'> | undefined = options;
@@ -1375,6 +1375,23 @@ describe('sandbox', () => {
       frames.complete();
       await expect(command.wait()).resolves.toMatchObject({ exitCode: 0 });
       expect(written.join('')).toBe('later');
+    });
+
+    it("says the command's own result when its output can't be written", async () => {
+      const { frames } = running();
+      const sandbox = await Sandbox.create();
+      const stdout = Object.assign(new PassThrough(), {
+        write: () => {
+          throw new Error('closed');
+        },
+      });
+
+      const command = await sandbox.runCommand({ cmd: 'sleep', detached: true, stdout });
+      frames.next({ stream: EXEC_STREAM.STDOUT, payload: Buffer.from('later') });
+      frames.next({ stream: EXEC_STREAM.EXIT, payload: Buffer.from('{"code":4}') });
+      frames.complete();
+
+      await expect(command.wait()).resolves.toMatchObject({ exitCode: 4 });
     });
 
     it('lets go of the command on abort, without stopping anything', async () => {

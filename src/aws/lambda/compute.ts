@@ -219,6 +219,8 @@ export class LambdaCompute implements SandboxCompute {
     args: (event: ExecSchema) => [{ ...event, spec: event.spec && { ...event.spec, env: event.spec.env && '[env]' } }],
   })
   async exec(event: ExecSchema, signal: AbortSignal): Promise<Exec> {
+    // An abort that came first sends no event, so nothing below would see it.
+    signal.throwIfAborted();
     if (event.spec?.detached) {
       throw new SandboxError('detached is not implemented on runtime aws.lambda');
     }

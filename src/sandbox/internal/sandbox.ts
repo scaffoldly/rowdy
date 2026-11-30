@@ -465,12 +465,23 @@ export class SandboxImpl implements Sandbox {
       );
       following$.connect();
       return firstValueFrom(race(aborted$, following$)).then(
-        // Its wait() resolves once the output it wrote has reached stdout and stderr too.
+        // Its wait() resolves once the output it wrote has reached stdout and stderr too, and says the command's own
+        // result whether or not they took it.
         (exec): Command => {
           const { wait } = exec;
           return Object.assign(exec, {
             wait: () =>
-              lastValueFrom(following$.pipe(ignoreElements(), defaultIfEmpty(undefined))).then(() => wait.call(exec)),
+              lastValueFrom(
+                following$.pipe(
+                  ignoreElements(),
+                  catchError(() => EMPTY),
+                  defaultIfEmpty(undefined)
+                )
+              )
+                .then(() => wait.call(exec))
+                .catch((error) => {
+                  throw humanize(error);
+                }),
           });
         },
         (error) => {
