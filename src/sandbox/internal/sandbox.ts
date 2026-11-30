@@ -131,7 +131,11 @@ export class SandboxImpl<R extends string = string, X extends object = object> i
         runtime.compute({ ...given, signal: this.environment.signal, pollInterval, log });
   }
 
-  @Trace((options?: SandboxOptions<string>) => options)
+  // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.
+  @Trace((options?: SandboxOptions<string>) => ({
+    ...options,
+    loggerProvider: options?.loggerProvider ?? (options?.logLevel ? 'stderr' : undefined),
+  }))
   @Attributes({
     args: (options?: SandboxOptions<string>) => ({
       [ATTR_CONTAINER_IMAGE_NAME]: options?.image ?? DEFAULTS.image,
@@ -236,7 +240,11 @@ export class SandboxImpl<R extends string = string, X extends object = object> i
     );
   }
 
-  @Trace((lookup: SandboxLookup<string>) => lookup)
+  // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.
+  @Trace((lookup: SandboxLookup<string>) => ({
+    ...lookup,
+    loggerProvider: lookup.loggerProvider ?? (lookup.logLevel ? 'stderr' : undefined),
+  }))
   @Attributes({
     args: (lookup: SandboxLookup<string>) => ({ 'rowdy.sandbox.name': lookup.name }),
     result: (sandbox: SandboxImpl) => ({
@@ -314,7 +322,11 @@ export class SandboxImpl<R extends string = string, X extends object = object> i
     });
   }
 
-  @Trace((options?: SandboxListOptions<string>) => options)
+  // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.
+  @Trace((options?: SandboxListOptions<string>) => ({
+    ...options,
+    loggerProvider: options?.loggerProvider ?? (options?.logLevel ? 'stderr' : undefined),
+  }))
   @Attributes({
     // Without one, every runtime.
     args: (options?: SandboxListOptions<string>) => ({
@@ -692,7 +704,11 @@ export class SandboxImpl<R extends string = string, X extends object = object> i
     if (this.compute.stoppable) await this.stop();
   }
 
-  @Trace((lookup: SandboxLookup<string>) => lookup)
+  // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.
+  @Trace((lookup: SandboxLookup<string>) => ({
+    ...lookup,
+    loggerProvider: lookup.loggerProvider ?? (lookup.logLevel ? 'stderr' : undefined),
+  }))
   @Attributes({
     args: (lookup: SandboxLookup<string>) => ({ 'rowdy.sandbox.name': lookup.name }),
     // Undefined when there was no sandbox to delete.

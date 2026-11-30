@@ -45,18 +45,17 @@ const sandbox = await Sandbox.create({ image: 'node:24', credentials });
 
 ## Logging
 
-Your program's stdout stays yours: by default, a sandbox writes its logs and its traces' lines to stderr. A
-`loggerProvider` on `Sandbox.create`, `get`, `list` or `delete` sends them to an OpenTelemetry logger provider instead,
-and `null` to rowdy's default logger, on stdout. Both, and `logLevel`, are kept for the process: later calls that leave
-them out use them too.
+Your program's stdout and stderr stay yours: by default, a sandbox logs nothing. A `logLevel` on `Sandbox.create`,
+`get`, `list` or `delete` writes its logs and its traces' lines to stderr at that level. A `loggerProvider` sends them
+to an OpenTelemetry logger provider instead, and `null` to rowdy's default logger, on stdout. Both are kept for the
+process: later calls that leave them out use them too.
 
-The level defaults to `info`, as the CLI's does, and each call of `Sandbox.create`, `get`, `list` and `delete`
-logs a `Span Ended` line at that level. The `logLevel` option sets it, and otherwise the variables in
-[Logging](../README.md#logging) do: `ROWDY_LOG_LEVEL`, `ROWDY_DEBUG` and `ROWDY_TRACE`. A variable
-wins only when `logLevel` is left out.
+Each call of `Sandbox.create`, `get`, `list` and `delete` logs a `Span Ended` line, at `warn` when it failed. Once a
+call has asked for logs, the variables in [Logging](../README.md#logging) set the level a `logLevel` leaves out:
+`ROWDY_LOG_LEVEL`, `ROWDY_DEBUG` and `ROWDY_TRACE`.
 
-```sh
-ROWDY_LOG_LEVEL=warn node index.js 2>rowdy.log
+```ts
+await Sandbox.create({ logLevel: 'warn' }); // rowdy's warnings and errors, on stderr
 ```
 
 Each line's `component` is the class that wrote it.
