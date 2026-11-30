@@ -55,6 +55,37 @@ export const framesOf = (): OperatorFunction<Uint8Array, ExecFrame> => (chunks) 
   });
 
 /**
+ * Each iteration subscribes anew and holds what arrives until it's asked for. Ending an iteration early unsubscribes.
+ */
+export const toAsyncIterable = <T>(source: Observable<T>): AsyncIterable<T> => ({
+  async *[Symbol.asyncIterator]() {
+    const arrived: T[] = [];
+    let ended: { error?: unknown } | undefined;
+    let wake: (() => void) | undefined;
+    const subscription = source.subscribe({
+      next: (value) => (arrived.push(value), wake?.()),
+      error: (error) => ((ended = { error }), wake?.()),
+      complete: () => ((ended = {}), wake?.()),
+    });
+    try {
+      for (;;) {
+        if (arrived.length) {
+          yield arrived.shift()!;
+        } else if (ended) {
+          if ('error' in ended) throw ended.error;
+          return;
+        } else {
+          await new Promise<void>((resolve) => (wake = resolve));
+          wake = undefined;
+        }
+      }
+    } finally {
+      subscription.unsubscribe();
+    }
+  },
+});
+
+/**
  * A command's handle over its frames, emitted once, completing with them. Unsubscribing stops waiting and fails the
  * handle; the command runs on until it exits or times out.
  */
@@ -77,7 +108,7 @@ export const execOf = (cmdId: () => string, source: Observable<ExecFrame>): Obse
       get truncated() {
         return truncated;
       },
-      frames: frames.asObservable(),
+      frames: toAsyncIterable(frames),
       stdout: async () => stdout.toString(),
       stderr: async () => stderr.toString(),
       wait: () =>

@@ -71,7 +71,7 @@ describe('execOf', () => {
     const frames = Array.from({ length: 100 }, (_, index) => out(`${index}`));
 
     const exec = await lastValueFrom(execOf(() => 'c', from([...frames, exit])));
-    const replayed = await lastValueFrom(exec.frames.pipe(toArray()));
+    const replayed = await lastValueFrom(from(exec.frames).pipe(toArray()));
 
     expect(replayed).toHaveLength(32);
     expect(replayed[replayed.length - 1]).toEqual(exit);

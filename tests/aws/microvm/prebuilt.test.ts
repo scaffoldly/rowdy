@@ -155,7 +155,7 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('looks for one without copying anything', async () => {
       const { compute } = setup(await built());
 
-      await lastValueFrom(compute.create(SPEC));
+      await compute.create(SPEC, new AbortController().signal);
 
       expect(compute['environment'].images.pullImage).toHaveBeenCalledWith(
         SPEC.image,
@@ -167,7 +167,7 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('starts the sandbox as a VM of the prebuilt image, named for it, building nothing', async () => {
       const { compute, sent, logged } = setup(await built());
 
-      await lastValueFrom(compute.create(SPEC));
+      await compute.create(SPEC, new AbortController().signal);
 
       expect(compute.sandboxId).toBe(MICROVM_ID);
       expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
@@ -183,7 +183,7 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('runs its VM with no role, so code in it has no credentials, and makes no role or log group', async () => {
       const { compute, sent } = setup(await built());
 
-      await lastValueFrom(compute.create(SPEC));
+      await compute.create(SPEC, new AbortController().signal);
 
       const run = input(sent, 'RunMicrovmCommand');
       expect(run?.executionRoleArn).toBeUndefined();
@@ -205,7 +205,7 @@ describe('aws microvm compute from a prebuilt image', () => {
         })
       );
 
-      await lastValueFrom(compute.create(SPEC));
+      await compute.create(SPEC, new AbortController().signal);
 
       expect(compute.sandboxId).toBe(MICROVM_ID);
       expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
@@ -214,7 +214,7 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('keeps its record by its VM', async () => {
       const { compute, sent } = setup(await built());
 
-      await lastValueFrom(compute.create(SPEC));
+      await compute.create(SPEC, new AbortController().signal);
 
       const { Bucket, Key, Body } = input(sent, 'PutObjectCommand') as { Bucket: string; Key: string; Body: string };
       expect(Bucket).toBe('rowdy-sandboxes-abc');
@@ -241,7 +241,7 @@ describe('aws microvm compute from a prebuilt image', () => {
         CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
       });
 
-      await lastValueFrom(compute.create(SPEC));
+      await compute.create(SPEC, new AbortController().signal);
 
       expect(names(sent)).toContain('CreateMicrovmImageCommand');
       expect(names(sent)).not.toContain('RunMicrovmCommand');
@@ -253,7 +253,7 @@ describe('aws microvm compute from a prebuilt image', () => {
         PutObjectCommand: () => Promise.reject(Object.assign(new Error('nope'), { name: 'AccessDenied' })),
       });
 
-      await expect(lastValueFrom(compute.create(SPEC))).rejects.toThrow('nope');
+      await expect(compute.create(SPEC, new AbortController().signal)).rejects.toThrow('nope');
 
       expect(input(sent, 'TerminateMicrovmCommand')).toEqual({ microvmIdentifier: MICROVM_ID });
     });
@@ -280,7 +280,7 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('is found by its VM id', async () => {
       const { compute } = setup(stored());
 
-      await lastValueFrom(compute.attach(MICROVM_ID, { sub: 'github:1' }));
+      await compute.attach(MICROVM_ID, { sub: 'github:1' }, new AbortController().signal);
 
       expect(compute.sandboxId).toBe(MICROVM_ID);
     });
@@ -288,20 +288,22 @@ describe('aws microvm compute from a prebuilt image', () => {
     it("is no one else's", async () => {
       const { compute } = setup(stored());
 
-      await expect(lastValueFrom(compute.attach(MICROVM_ID, { sub: 'github:2' }))).rejects.toBeInstanceOf(SandboxError);
+      await expect(
+        compute.attach(MICROVM_ID, { sub: 'github:2' }, new AbortController().signal)
+      ).rejects.toBeInstanceOf(SandboxError);
     });
 
     it('completes without a sandbox once its record is gone, a miss rather than an error', async () => {
       const { compute } = setup(stored(null));
 
-      await expect(lastValueFrom(compute.attach(MICROVM_ID), { defaultValue: 'none' })).resolves.toBe('none');
+      await expect(compute.attach(MICROVM_ID, undefined, new AbortController().signal)).resolves.toBeUndefined();
     });
 
     it('stops by ending only its VM', async () => {
       const { compute, sent } = setup(stored());
-      await lastValueFrom(compute.attach(MICROVM_ID));
+      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-      await lastValueFrom(compute.stop());
+      await compute.stop();
 
       expect(sent.filter(({ name }) => name === 'TerminateMicrovmCommand').map(({ input }) => input)).toEqual([
         { microvmIdentifier: MICROVM_ID },
@@ -323,10 +325,10 @@ describe('aws microvm compute from a prebuilt image', () => {
         SuspendMicrovmCommand: () => ({}),
         ResumeMicrovmCommand: () => ({}),
       });
-      await lastValueFrom(compute.attach(MICROVM_ID));
+      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-      await lastValueFrom(compute.suspend());
-      await lastValueFrom(compute.resume());
+      await compute.suspend();
+      await compute.resume();
 
       expect(
         sent.filter(({ name }) => /^(Suspend|Resume)MicrovmCommand$/.test(name)).map(({ name, input }) => [name, input])
@@ -342,9 +344,9 @@ describe('aws microvm compute from a prebuilt image', () => {
       [{ microvmId: MICROVM_ID, state: 'TERMINATED', startedAt: new Date(0) }, 'stopped'],
     ])('says from %j that it is %s', async (vm, status) => {
       const { compute } = setup({ ...stored(), GetMicrovmCommand: () => vm });
-      await lastValueFrom(compute.attach(MICROVM_ID));
+      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-      expect(await lastValueFrom(compute.status())).toMatchObject({ name: MICROVM_ID, status });
+      expect(await compute.status()).toMatchObject({ name: MICROVM_ID, status });
     });
 
     it("can't resume once its VM has ended", async () => {
@@ -353,9 +355,9 @@ describe('aws microvm compute from a prebuilt image', () => {
         GetMicrovmCommand: () => ({ microvmId: MICROVM_ID, state: 'TERMINATED' }),
         ResumeMicrovmCommand: () => Promise.reject(Object.assign(new Error('gone'), { name: 'ConflictException' })),
       });
-      await lastValueFrom(compute.attach(MICROVM_ID));
+      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-      await expect(lastValueFrom(compute.resume())).rejects.toThrow('This sandbox has stopped');
+      await expect(compute.resume()).rejects.toThrow('This sandbox has stopped');
     });
 
     it("can't run a command once its VM has ended", async () => {
@@ -363,16 +365,16 @@ describe('aws microvm compute from a prebuilt image', () => {
         ...stored(),
         GetMicrovmCommand: () => ({ microvmId: MICROVM_ID, state: 'TERMINATED' }),
       });
-      await lastValueFrom(compute.attach(MICROVM_ID));
+      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
       await expect(lastValueFrom(compute['vm']())).rejects.toBeInstanceOf(SandboxError);
     });
 
     it('deletes its VM and its record, never the prebuilt image', async () => {
       const { compute, sent } = setup(stored());
-      await lastValueFrom(compute.attach(MICROVM_ID));
+      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-      await lastValueFrom(compute.delete());
+      await compute.delete();
 
       expect(input(sent, 'TerminateMicrovmCommand')).toEqual({ microvmIdentifier: MICROVM_ID });
       expect(input(sent, 'DeleteObjectCommand')).toEqual({
@@ -403,39 +405,41 @@ describe('aws microvm compute from a prebuilt image', () => {
           .spyOn(compute as unknown as { readFile: MicrovmCompute['readFile'] }, 'readFile')
           .mockImplementation((path: string, { offset = 0 }) => {
             const file = versions[Math.min(reads++, versions.length - 1)]!;
-            return of(path === `/var/lib/rowdy/exec/${EXEC}.jsonl` ? Buffer.from(file).subarray(offset) : null);
+            return Promise.resolve(
+              path === `/var/lib/rowdy/exec/${EXEC}.jsonl` ? Buffer.from(file).subarray(offset) : null
+            );
           });
       };
 
       it('reads every line, and how it ended', async () => {
         const { compute } = setup(stored());
-        await lastValueFrom(compute.attach(MICROVM_ID));
+        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
         vmFile(compute, FILE);
 
-        const read = await lastValueFrom(compute.output(cmdId));
+        const read = await compute.output(cmdId);
 
         expect(read).toMatchObject({ text: 'one\ntwo\n', exitCode: 3, dropped: false });
       });
 
       it('reads one stream', async () => {
         const { compute } = setup(stored());
-        await lastValueFrom(compute.attach(MICROVM_ID));
+        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
         vmFile(compute, FILE);
 
-        await expect(lastValueFrom(compute.output(cmdId, { stream: 'stderr' }))).resolves.toMatchObject({
+        await expect(compute.output(cmdId, { stream: 'stderr' })).resolves.toMatchObject({
           text: 'two\n',
         });
       });
 
       it('reads on from its cursor, a line written half-way included once it is whole', async () => {
         const { compute } = setup(stored());
-        await lastValueFrom(compute.attach(MICROVM_ID));
+        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
         const first = json(0, 1, 'one\n');
         const half = json(1, 1, 'two\n').slice(0, 10);
         const read = vmFile(compute, first + half, FILE.replace(json(1, 2, 'two\n'), json(1, 1, 'two\n')));
 
-        const before = await lastValueFrom(compute.output(cmdId));
-        const after = await lastValueFrom(compute.output(cmdId, { cursor: before.cursor }));
+        const before = await compute.output(cmdId);
+        const after = await compute.output(cmdId, { cursor: before.cursor });
 
         expect(before).toMatchObject({ text: 'one\n', exitCode: undefined, cursor: `${Buffer.byteLength(first)}.1` });
         expect(after).toMatchObject({ text: 'two\n', exitCode: 3 });
@@ -444,7 +448,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       it('waits for more with a timeout, until it ends', async () => {
         const { compute } = setup(stored());
-        await lastValueFrom(compute.attach(MICROVM_ID));
+        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
         const timing = { ...EXEC_FILE_POLL };
         Object.assign(EXEC_FILE_POLL, { delay: 1 });
         vmFile(
@@ -454,7 +458,7 @@ describe('aws microvm compute from a prebuilt image', () => {
           FILE.replace(json(1, 2, 'two\n'), json(1, 1, 'two\n'))
         );
 
-        const read = await lastValueFrom(compute.output(cmdId, { timeout: 5_000 }));
+        const read = await compute.output(cmdId, { timeout: 5_000 });
         Object.assign(EXEC_FILE_POLL, timing);
 
         expect(read).toMatchObject({ text: 'one\ntwo\n', exitCode: 3 });
@@ -465,16 +469,16 @@ describe('aws microvm compute from a prebuilt image', () => {
           ...stored(),
           GetMicrovmCommand: () => ({ microvmId: MICROVM_ID, state: 'TERMINATED' }),
         });
-        await lastValueFrom(compute.attach(MICROVM_ID));
+        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
 
-        await expect(lastValueFrom(compute.output(cmdId))).rejects.toThrow(
+        await expect(compute.output(cmdId)).rejects.toThrow(
           'This sandbox has stopped, and its command output went with it.'
         );
       });
 
       it('refuses a command id that names no file of its own', async () => {
         const { compute } = setup(stored());
-        await lastValueFrom(compute.attach(MICROVM_ID));
+        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
         const sneaky = exec.CmdId.stringify({
           sandbox: MICROVM_ID,
           day: '2026/11/13',
@@ -483,7 +487,7 @@ describe('aws microvm compute from a prebuilt image', () => {
           exec: '..',
         });
 
-        await expect(lastValueFrom(compute.output(sneaky))).rejects.toBeInstanceOf(SandboxError);
+        await expect(compute.output(sneaky)).rejects.toBeInstanceOf(SandboxError);
       });
     });
   });

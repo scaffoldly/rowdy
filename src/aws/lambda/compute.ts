@@ -2,20 +2,30 @@ import { LambdaClient, ListTagsCommand, paginateListFunctions } from '@aws-sdk/c
 import {
   catchError,
   concatMap,
+  connectable,
   defer,
   EMPTY,
   filter,
   finalize,
+  firstValueFrom,
   from,
+  fromEvent,
+  iif,
   last,
+  lastValueFrom,
   map,
   mergeMap,
+  NEVER,
   Observable,
   of,
+  race,
+  ReplaySubject,
   shareReplay,
   switchMap,
+  takeUntil,
   tap,
   throwError,
+  toArray,
 } from 'rxjs';
 import { ROWDY_LAYERS } from '../../api/internal/layers';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
@@ -27,7 +37,7 @@ import { concurrency } from '../../concurrency';
 import type { SandboxEnvironment } from '../../sandbox/internal/environment';
 import { CmdId, execOutput } from '../exec';
 import type { LambdaFunction } from './index';
-import { Attributes, Redact, Trace } from '../../log';
+import { Attributes, Logger, Redact, Trace } from '../../log';
 import { isNotFound } from '../shared';
 
 @Trace
@@ -57,9 +67,13 @@ export class LambdaCompute implements SandboxCompute {
   }
 
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.lambda' }) })
-  static list(credentials?: AwsSandboxOptions['credentials']): Observable<SandboxMetadata> {
+  static async list(
+    credentials: AwsSandboxOptions['credentials'] | undefined,
+    _log?: Logger,
+    signal?: AbortSignal
+  ): Promise<SandboxMetadata[]> {
     const lambda = new LambdaClient({ credentials });
-    return from(paginateListFunctions({ client: lambda }, {})).pipe(
+    const listed$ = from(paginateListFunctions({ client: lambda }, {})).pipe(
       concatMap(({ Functions = [] }) => Functions),
       // Only a function deployed as a sandbox runs commands.
       filter(({ Environment: env }) => env?.Variables?.ROWDY_SANDBOX === 'true'),
@@ -81,7 +95,18 @@ export class LambdaCompute implements SandboxCompute {
           ),
         concurrency()
       ),
+      toArray(),
       finalize(() => lambda.destroy())
+    );
+    return lastValueFrom(
+      race(
+        signal
+          ? iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+              switchMap(() => throwError(() => signal.reason))
+            )
+          : NEVER,
+        listed$
+      )
     );
   }
 
@@ -127,8 +152,11 @@ export class LambdaCompute implements SandboxCompute {
   }
 
   @Redact({ args: (spec: ComputeSpec) => [{ ...spec, env: '[env]' }] })
-  create({ image, name, timeout, memory, env, meta, layersFrom }: ComputeSpec): Observable<this> {
-    return this.lambda$.pipe(
+  async create(
+    { image, name, timeout, memory, env, meta, layersFrom }: ComputeSpec,
+    signal: AbortSignal
+  ): Promise<this> {
+    const created$ = this.lambda$.pipe(
       switchMap((lambda) => {
         lambda.imageService = lambda.imageService.withLayersFrom([ROWDY_LAYERS, ...layersFrom]);
         lambda
@@ -148,10 +176,18 @@ export class LambdaCompute implements SandboxCompute {
         return this;
       })
     );
+    return lastValueFrom(
+      race(
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
+        created$
+      )
+    );
   }
 
-  attach(sandboxId: string, meta: Record<string, string> = {}): Observable<this> {
-    return this.lambda$.pipe(
+  async attach(sandboxId: string, meta: Record<string, string> = {}, signal: AbortSignal): Promise<this | undefined> {
+    const attached$ = this.lambda$.pipe(
       switchMap((lambda) => lambda.withArn(sandboxId)),
       catchError((error) => (isNotFound(error) ? EMPTY : throwError(() => error))),
       map((lambda) => {
@@ -168,22 +204,49 @@ export class LambdaCompute implements SandboxCompute {
         return this;
       })
     );
+    return lastValueFrom(
+      race(
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
+        attached$
+      ),
+      { defaultValue: undefined }
+    );
   }
 
   @Redact({
     args: (event: ExecSchema) => [{ ...event, spec: event.spec && { ...event.spec, env: event.spec.env && '[env]' } }],
   })
-  exec(event: ExecSchema): Observable<Exec> {
+  async exec(event: ExecSchema, signal: AbortSignal): Promise<Exec> {
     if (event.spec?.detached) {
-      return throwError(() => new SandboxError('detached is not implemented on runtime aws.lambda'));
+      throw new SandboxError('detached is not implemented on runtime aws.lambda');
     }
-    return this.lambda$.pipe(switchMap((lambda) => lambda.exec(event)));
+    // Followed until the command exits or the signal aborts, whether or not its frames are read.
+    const exec$ = connectable(
+      this.lambda$.pipe(
+        switchMap((lambda) => lambda.exec(event)),
+        takeUntil(fromEvent(signal, 'abort'))
+      ),
+      { connector: () => new ReplaySubject<Exec>(1), resetOnDisconnect: false }
+    );
+    // Subscribed before connecting, so an abort rejects with its reason, not with the handle's end.
+    const handle = firstValueFrom(
+      race(
+        iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+          switchMap(() => throwError(() => signal.reason))
+        ),
+        exec$
+      )
+    );
+    exec$.connect();
+    return handle;
   }
 
   // A command's output is the sandbox's, and can be anything.
   @Redact(() => '[output]')
-  output(cmdId: string, options?: ExecOutputOptions): Observable<ExecOutput> {
-    return this.lambda$.pipe(
+  async output(cmdId: string, options?: ExecOutputOptions): Promise<ExecOutput> {
+    const output$ = this.lambda$.pipe(
       switchMap((lambda) => {
         const { day, version, vm, exec } = CmdId.parse(cmdId, this.sandboxId);
         const [, , , region, account] = this.arn.split(':');
@@ -196,22 +259,23 @@ export class LambdaCompute implements SandboxCompute {
         );
       })
     );
+    return lastValueFrom(output$);
   }
 
-  stop(): Observable<this> {
-    return throwError(() => new SandboxError('stop is not implemented on runtime aws.lambda'));
+  async stop(): Promise<this> {
+    throw new SandboxError('stop is not implemented on runtime aws.lambda');
   }
 
-  suspend(): Observable<this> {
-    return throwError(() => new SandboxError('suspend is not implemented on runtime aws.lambda'));
+  async suspend(): Promise<this> {
+    throw new SandboxError('suspend is not implemented on runtime aws.lambda');
   }
 
-  resume(): Observable<this> {
-    return throwError(() => new SandboxError('resume is not implemented on runtime aws.lambda'));
+  async resume(): Promise<this> {
+    throw new SandboxError('resume is not implemented on runtime aws.lambda');
   }
 
-  status(): Observable<SandboxMetadata> {
-    return this.lambda$.pipe(
+  async status(): Promise<SandboxMetadata> {
+    const status$ = this.lambda$.pipe(
       map((lambda): SandboxMetadata => {
         const { Configuration, Tags } = lambda.Status;
         const { State, StateReason } = Configuration ?? {};
@@ -228,30 +292,33 @@ export class LambdaCompute implements SandboxCompute {
         };
       })
     );
+    return lastValueFrom(status$);
   }
 
-  delete(): Observable<this> {
-    return this.lambda$.pipe(
-      // Deleted already, by this handle.
-      switchMap((lambda) => (lambda.State.FunctionArn ? lambda.delete() : of(lambda))),
-      last(),
-      map(() => this)
+  async delete(): Promise<this> {
+    return lastValueFrom(
+      this.lambda$.pipe(
+        // Deleted already, by this handle.
+        switchMap((lambda) => (lambda.State.FunctionArn ? lambda.delete() : of(lambda))),
+        last(),
+        map(() => this)
+      )
     );
   }
 
-  writeFile(): Observable<void> {
-    return throwError(() => new SandboxError('files are not implemented on runtime aws.lambda'));
+  async writeFile(): Promise<void> {
+    throw new SandboxError('files are not implemented on runtime aws.lambda');
   }
 
-  readFile(): Observable<Buffer | null> {
-    return throwError(() => new SandboxError('files are not implemented on runtime aws.lambda'));
+  async readFile(): Promise<Buffer | null> {
+    throw new SandboxError('files are not implemented on runtime aws.lambda');
   }
 
-  mkDir(): Observable<void> {
-    return throwError(() => new SandboxError('files are not implemented on runtime aws.lambda'));
+  async mkDir(): Promise<void> {
+    throw new SandboxError('files are not implemented on runtime aws.lambda');
   }
 
-  url(): Observable<SandboxUrl> {
-    return throwError(() => new SandboxError('url is not implemented on runtime aws.lambda'));
+  async url(): Promise<SandboxUrl> {
+    throw new SandboxError('url is not implemented on runtime aws.lambda');
   }
 }
