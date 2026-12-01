@@ -12,7 +12,24 @@ export const DEFAULTS = { image: 'scaffoldly/sandbox', timeout: 15 * 60 * 1000, 
 /** The sizes a sandbox's `memory` takes, in MB. */
 export const SANDBOX_MEMORY = [512, 1024, 2048, 4096, 8192, 16384] as const;
 
-/** What a sandbox is, whatever it runs on. `timeout` is in milliseconds, `memory` in MB. */
+/**
+ * `timeout` in milliseconds, in whole seconds, or as seconds when only seconds fit under `max`, in milliseconds:
+ * undefined when it could be either, or neither. Over `max` is `max`.
+ */
+export const timeoutMs = (timeout: number, max: number): number | undefined => {
+  if (typeof timeout !== 'number' || Number.isNaN(timeout) || timeout <= 0) return undefined;
+  const seconds = timeout <= max / 1000;
+  const milliseconds = timeout >= 1000;
+  // Both fit: whole seconds in milliseconds is a multiple of 1000, so one that isn't is seconds.
+  if (seconds && (!milliseconds || timeout % 1000 !== 0)) return Math.min(Math.ceil(timeout) * 1000, max);
+  if (milliseconds && !seconds) return Math.min(Math.ceil(timeout / 1000) * 1000, max);
+  return undefined;
+};
+
+/**
+ * What a sandbox is, whatever it runs on. `memory` is in MB. `timeout` is as the caller gave it: in milliseconds, or
+ * seconds where only seconds fit, which `timeoutMs` says.
+ */
 export type ComputeSpec = {
   image: string;
   name: string;

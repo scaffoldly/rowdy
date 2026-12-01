@@ -35,7 +35,7 @@ import { ExecFinished, ExecFrame } from '../src/api/types';
 import { CmdId, execOf, toAsyncIterable } from '../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import { S3Client } from '@aws-sdk/client-s3';
-import { SandboxError } from '../src/sandbox/internal/compute';
+import { SandboxError, timeoutMs } from '../src/sandbox/internal/compute';
 import { EXEC_STREAM, execFrame } from '../src/proxy/shell';
 import { computeHash, SandboxImpl } from '../src/sandbox/internal/sandbox';
 
@@ -116,6 +116,44 @@ const missing = (): Observable<never> =>
 // The default options as they were hashed before compute joined them.
 const UNHASHED =
   '{"image":"scaffoldly/sandbox","timeout":900000,"memory":512,"env":[["HOME","/tmp"],["XDG_CACHE_HOME","/tmp/.cache"],["XDG_CONFIG_HOME","/tmp/.config"],["XDG_DATA_HOME","/tmp/.local/share"],["XDG_STATE_HOME","/tmp/.local/state"]]}';
+
+describe('timeoutMs', () => {
+  it.each([
+    [1, 1000],
+    [0.5, 1000],
+    [900, 900_000],
+    [14_400, 14_400_000],
+    [1500, 1_500_000],
+    [28_800, 28_800_000],
+    [28_801, 29_000],
+    [60_000, 60_000],
+    [60_500, 61_000],
+    [28_800_000, 28_800_000],
+    [86_400_000, 28_800_000],
+    [Infinity, 28_800_000],
+  ])('reads %p as %p ms, with 8 hours the most', (timeout, ms) => {
+    expect(timeoutMs(timeout, 28_800_000)).toBe(ms);
+  });
+
+  it.each([1000, 5000, 18_000, 28_000, 0, -1, -Infinity, NaN, '5'])(
+    "can't tell what %p is, with 8 hours the most",
+    (timeout) => {
+      expect(timeoutMs(timeout as number, 28_800_000)).toBeUndefined();
+    }
+  );
+
+  it.each([
+    [900, 900_000],
+    [1000, 1000],
+    [900_001, 900_000],
+  ])('reads %p as %p ms, with 15 minutes the most', (timeout, ms) => {
+    expect(timeoutMs(timeout, 900_000)).toBe(ms);
+  });
+
+  it.each([900.5, 901, 999])('reads %p as neither, with 15 minutes the most', (timeout) => {
+    expect(timeoutMs(timeout, 900_000)).toBeUndefined();
+  });
+});
 
 describe('sandbox', () => {
   const deployed = (): Observable<LambdaFunction> => of(LambdaFunction.prototype);
@@ -286,6 +324,19 @@ describe('sandbox', () => {
       expect(timeout).toHaveBeenCalledWith(60);
     });
 
+    it.each([
+      [600, 600],
+      [1500, 2],
+      [900_001, 900],
+    ])('applies a timeout of %p as %p seconds', async (given, seconds) => {
+      const timeout = jest.spyOn(LambdaFunction.prototype, 'withTimeout');
+
+      const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda', timeout: given });
+
+      expect(timeout).toHaveBeenCalledWith(seconds);
+      expect(sandbox['compute'].timeout).toBe(seconds * 1000);
+    });
+
     it('defaults to the 15 minute timeout', async () => {
       const timeout = jest.spyOn(LambdaFunction.prototype, 'withTimeout');
 
@@ -409,9 +460,9 @@ describe('sandbox', () => {
     });
 
     it.each([
-      ['a timeout under 1 second', { timeout: 999 }],
-      ['a timeout over 15 minutes', { timeout: 900_001 }],
-      ['a timeout of partial seconds', { timeout: 1500 }],
+      ['a timeout too long as seconds, too short as milliseconds', { timeout: 950 }],
+      ['a timeout of 0', { timeout: 0 }],
+      ['a negative timeout', { timeout: -1 }],
       ['a timeout that is not a number', { timeout: NaN }],
       ['memory under 128 MB', { memory: 127 }],
       ['memory over 10240 MB', { memory: 10241 }],

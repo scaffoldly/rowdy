@@ -28,10 +28,15 @@ Installing the package and AWS credentials are covered in [the SDK docs](../sdk.
 checks them against that choice, and `Sandbox.create` throws a `RangeError` for a value out of range
 before anything reaches AWS.
 
+`timeout` is rounded up to whole seconds, and one over the most is the most. A number that fits only as
+seconds is read as seconds, so `14400` is 4 hours. One that fits as either is a `RangeError`: on
+`aws.microvm`, a multiple of 1000 from 1000 to 28000, like `5000`, could be 5 seconds or 83 minutes.
+The sandbox's `timeout` says the milliseconds it took.
+
 |                         | `aws.lambda`                       | `aws.microvm` (default)               |
 | ----------------------- | ---------------------------------- | ------------------------------------- |
 | Runs on                 | A Lambda function                  | A Lambda MicroVM                      |
-| `timeout`, in ms        | 1000 to 900000, whole seconds      | 1000 to 28800000, whole seconds       |
+| `timeout`, in ms        | 1000 to 900000, or 1 to 900 s      | 1000 to 28800000, or 1 to 28800 s     |
 | `timeout` limits        | Each command                       | The VM's idle time before it suspends |
 | `memory`, in MB         | 128 to 10240, whole                | 512, 1024, 2048, 4096 or 8192         |
 | `env`                   | No limit from rowdy                | At most 50 variables                  |

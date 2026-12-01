@@ -106,8 +106,36 @@ describe('aws microvm compute', () => {
       expect(() => new MicrovmRuntime().assert({ ...valid, timeout: 28_800_000, memory: 8192 })).not.toThrow();
     });
 
-    it.each([500, 1500, 28_801_000])('refuses a timeout of %d', (timeout) => {
-      expect(() => new MicrovmRuntime().assert({ ...valid, timeout })).toThrow('timeout must be whole seconds');
+    it.each([
+      [
+        5000,
+        'timeout is milliseconds idle before the sandbox suspends, 1000 to 28800000 (4 hours is 14400000), or seconds up to 28800; got 5000, which could be either',
+      ],
+      [
+        0,
+        'timeout is milliseconds idle before the sandbox suspends, 1000 to 28800000 (4 hours is 14400000), or seconds up to 28800; got 0',
+      ],
+    ])('refuses a timeout of %d', (timeout, message) => {
+      expect(() => new MicrovmRuntime().assert({ ...valid, timeout })).toThrow(message);
+    });
+
+    it.each([500, 1500, 14_400, 28_801_000])('takes a timeout of %d', (timeout) => {
+      expect(() => new MicrovmRuntime().assert({ ...valid, timeout })).not.toThrow();
+    });
+
+    it('says the timeout it took, in milliseconds, as its runtime makes it', async () => {
+      const create = jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
+        return Promise.resolve(this);
+      });
+
+      const compute = await new MicrovmRuntime().create(
+        { ...SPEC, timeout: 14_400 },
+        new SandboxEnvironment(),
+        new AbortController().signal
+      );
+
+      expect(compute.timeout).toBe(14_400_000);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ timeout: 14_400_000 }), expect.any(AbortSignal));
     });
 
     it.each([128, 600, 10240])('refuses %d MB', (memory) => {

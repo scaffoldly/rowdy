@@ -50,9 +50,11 @@ export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions
    */
   wait?: boolean;
   /**
-   * Milliseconds, in whole seconds. On `aws.microvm`, without traffic to the VM before it suspends, 1000 to 28800000:
-   * a suspended VM resumes on its next request, until 8 hours after it started, when AWS ends it either way. On
-   * `aws.lambda`, until the sandbox stops, 1000 to 900000.
+   * Milliseconds, rounded up to whole seconds. On `aws.microvm`, without traffic to the VM before it suspends, 1000 to
+   * 28800000: a suspended VM resumes on its next request, until 8 hours after it started, when AWS ends it either way.
+   * On `aws.lambda`, each command, 1000 to 900000. Over the most is the most. A number that only fits as seconds, like
+   * 14400, is read as seconds; one that fits as either, like 5000 on `aws.microvm`, is a `RangeError`. The sandbox's
+   * `timeout` says the milliseconds it took.
    */
   timeout?: number;
   /** Memory in megabytes. `aws.lambda` takes up to 8192. */

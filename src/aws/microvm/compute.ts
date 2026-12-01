@@ -68,6 +68,7 @@ import {
   SandboxCompute,
   SandboxError,
   SandboxRuntime,
+  timeoutMs,
 } from '../../sandbox/internal/compute';
 import { META_TAG, TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
 import { isNotFound } from '../shared';
@@ -131,8 +132,12 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
   override readonly env = {};
 
   async create(spec: ComputeSpec, environment: SandboxEnvironment, signal: AbortSignal): Promise<MicrovmCompute> {
-    const { name, meta, memory, timeout } = spec;
-    return new MicrovmCompute(this, environment, undefined, { name, meta, memory, timeout }).create(spec, signal);
+    const timeout = timeoutMs(spec.timeout, 28_800_000)!;
+    const { name, meta, memory } = spec;
+    return new MicrovmCompute(this, environment, undefined, { name, meta, memory, timeout }).create(
+      { ...spec, timeout },
+      signal
+    );
   }
 
   async lookup(
@@ -266,8 +271,10 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
   }
 
   assert({ timeout, memory, env, meta }: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void {
-    if (timeout !== undefined && (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 28_800_000)) {
-      throw new RangeError(`timeout must be whole seconds from 1000 to 28800000 ms, got ${timeout}`);
+    if (timeout !== undefined && timeoutMs(timeout, 28_800_000) === undefined) {
+      throw new RangeError(
+        `timeout is milliseconds idle before the sandbox suspends, 1000 to 28800000 (4 hours is 14400000), or seconds up to 28800; got ${timeout}${timeout >= 1000 && timeout <= 28_800 ? ', which could be either' : ''}`
+      );
     }
     if (memory !== undefined && !(SANDBOX_MEMORY as readonly number[]).includes(memory)) {
       throw new RangeError(`memory must be one of ${SANDBOX_MEMORY.join(', ')}, got ${memory}`);

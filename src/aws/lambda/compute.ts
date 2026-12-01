@@ -30,7 +30,7 @@ import { ROWDY_LAYERS } from '../../api/internal/layers';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
 import type { AwsOptions, SandboxMetadata, SandboxUrl } from '../../sandbox';
 import type { ExecSpec } from '../../routes';
-import { ComputeSpec, SandboxCompute, SandboxError, SandboxRuntime } from '../../sandbox/internal/compute';
+import { ComputeSpec, SandboxCompute, SandboxError, SandboxRuntime, timeoutMs } from '../../sandbox/internal/compute';
 import { META_TAG, TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
 import { concurrency } from '../../concurrency';
 import type { SandboxEnvironment } from '../../sandbox/internal/environment';
@@ -55,8 +55,10 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
 
   // Lambda takes Timeout in whole seconds, 1 to 900, and MemorySize in whole MB, 128 to 10240.
   assert({ timeout, memory, meta }: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void {
-    if (timeout !== undefined && (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 900_000)) {
-      throw new RangeError(`timeout must be whole seconds from 1000 to 900000 ms, got ${timeout}`);
+    if (timeout !== undefined && timeoutMs(timeout, 900_000) === undefined) {
+      throw new RangeError(
+        `timeout is milliseconds each command can run, 1000 to 900000 (15 minutes is 900000), or seconds up to 900; got ${timeout}`
+      );
     }
     if (memory !== undefined && (!Number.isInteger(memory) || memory < 128 || memory > 10240)) {
       throw new RangeError(`memory must be whole MB from 128 to 10240, got ${memory}`);
@@ -69,8 +71,12 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
   }
 
   async create(spec: ComputeSpec, environment: SandboxEnvironment, signal: AbortSignal): Promise<LambdaCompute> {
-    const { name, meta, memory, timeout } = spec;
-    return new LambdaCompute(this, environment, undefined, { name, meta, memory, timeout }).create(spec, signal);
+    const timeout = timeoutMs(spec.timeout, 900_000)!;
+    const { name, meta, memory } = spec;
+    return new LambdaCompute(this, environment, undefined, { name, meta, memory, timeout }).create(
+      { ...spec, timeout },
+      signal
+    );
   }
 
   async lookup(name: string, environment: SandboxEnvironment, signal: AbortSignal): Promise<LambdaCompute | undefined> {
