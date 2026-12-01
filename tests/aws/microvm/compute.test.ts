@@ -565,11 +565,11 @@ describe('aws microvm compute', () => {
     });
   });
 
-  describe('attach', () => {
+  describe('lookup', () => {
     it('connects to a sandbox', async () => {
       const { compute } = setup({ ListTagsCommand: () => ({ Tags: { 'run.rowdy.aws': 'microvm' } }) });
 
-      await compute.attach('sandbox-box', undefined, new AbortController().signal);
+      await compute.lookup('sandbox-box', new AbortController().signal);
 
       expect(compute.sandboxId).toBe('sandbox-box');
     });
@@ -577,7 +577,7 @@ describe('aws microvm compute', () => {
     it("finds a sandbox by its name, at the ARN of the caller's own account and region", async () => {
       const { compute, sent } = setup({ ListTagsCommand: () => ({ Tags: { 'run.rowdy.aws': 'microvm' } }) });
 
-      await compute.attach('sandbox-box', undefined, new AbortController().signal);
+      await compute.lookup('sandbox-box', new AbortController().signal);
 
       expect(input(sent, 'ListTagsCommand')).toEqual({ Resource: IMAGE_ARN });
       expect(compute['imageArn']).toBe(IMAGE_ARN);
@@ -586,27 +586,23 @@ describe('aws microvm compute', () => {
     it('refuses an image that is not one', async () => {
       const { compute } = setup({ ListTagsCommand: () => ({ Tags: {} }) });
 
-      await expect(compute.attach('sandbox-box', undefined, new AbortController().signal)).rejects.toThrow(
+      await expect(compute.lookup('sandbox-box', new AbortController().signal)).rejects.toThrow(
         'Not a sandbox: sandbox-box'
       );
     });
 
-    it('connects to a sandbox whose meta has every entry asked for', async () => {
+    it('connects to a sandbox by its name', async () => {
       const Tags = { 'run.rowdy.aws': 'microvm', 'run.rowdy.meta.sub': 'github:1', 'run.rowdy.meta.x': 'y' };
       const { compute } = setup({ ListTagsCommand: () => ({ Tags }) });
 
-      await expect(compute.attach('sandbox-box', { sub: 'github:1' }, new AbortController().signal)).resolves.toBe(
-        compute
-      );
+      await expect(compute.lookup('sandbox-box', new AbortController().signal)).resolves.toBe(compute);
     });
 
-    it("refuses a sandbox whose meta doesn't match", async () => {
+    it("finds a sandbox whoever's it is: whose it is, rowdy says, by its meta", async () => {
       const Tags = { 'run.rowdy.aws': 'microvm', 'run.rowdy.meta.sub': 'github:1' };
       const { compute } = setup({ ListTagsCommand: () => ({ Tags }) });
 
-      await expect(compute.attach('sandbox-box', { sub: 'github:2' }, new AbortController().signal)).rejects.toThrow(
-        'Not a sandbox: sandbox-box'
-      );
+      await expect(compute.lookup('sandbox-box', new AbortController().signal)).resolves.toBe(compute);
     });
   });
 

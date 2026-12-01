@@ -287,28 +287,26 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('is found by its VM id', async () => {
       const { compute } = setup(stored());
 
-      await compute.attach(MICROVM_ID, { sub: 'github:1' }, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       expect(compute.sandboxId).toBe(MICROVM_ID);
     });
 
-    it("is no one else's", async () => {
+    it("is found whoever's it is: whose it is, rowdy says, by its meta", async () => {
       const { compute } = setup(stored());
 
-      await expect(
-        compute.attach(MICROVM_ID, { sub: 'github:2' }, new AbortController().signal)
-      ).rejects.toBeInstanceOf(SandboxError);
+      await expect(compute.lookup(MICROVM_ID, new AbortController().signal)).resolves.toBe(compute);
     });
 
     it('completes without a sandbox once its record is gone, a miss rather than an error', async () => {
       const { compute } = setup(stored(null));
 
-      await expect(compute.attach(MICROVM_ID, undefined, new AbortController().signal)).resolves.toBeUndefined();
+      await expect(compute.lookup(MICROVM_ID, new AbortController().signal)).resolves.toBeUndefined();
     });
 
     it('stops by ending only its VM', async () => {
       const { compute, sent } = setup(stored());
-      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       await compute.stop();
 
@@ -332,7 +330,7 @@ describe('aws microvm compute from a prebuilt image', () => {
         SuspendMicrovmCommand: () => ({}),
         ResumeMicrovmCommand: () => ({}),
       });
-      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       await compute.suspend();
       await compute.resume();
@@ -351,7 +349,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       [{ microvmId: MICROVM_ID, state: 'TERMINATED', startedAt: new Date(0) }, 'stopped'],
     ])('says from %j that it is %s', async (vm, status) => {
       const { compute } = setup({ ...stored(), GetMicrovmCommand: () => vm });
-      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       expect(await compute.metadata()).toMatchObject({ name: MICROVM_ID, status });
     });
@@ -362,7 +360,7 @@ describe('aws microvm compute from a prebuilt image', () => {
         GetMicrovmCommand: () => ({ microvmId: MICROVM_ID, state: 'TERMINATED' }),
         ResumeMicrovmCommand: () => Promise.reject(Object.assign(new Error('gone'), { name: 'ConflictException' })),
       });
-      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       await expect(compute.resume()).rejects.toThrow('This sandbox has stopped');
     });
@@ -372,14 +370,14 @@ describe('aws microvm compute from a prebuilt image', () => {
         ...stored(),
         GetMicrovmCommand: () => ({ microvmId: MICROVM_ID, state: 'TERMINATED' }),
       });
-      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       await expect(lastValueFrom(compute['vm']())).rejects.toBeInstanceOf(SandboxError);
     });
 
     it('deletes its VM and its record, never the prebuilt image', async () => {
       const { compute, sent } = setup(stored());
-      await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+      await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       await compute.delete();
 
@@ -420,7 +418,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       it('reads every line, and how it ended', async () => {
         const { compute } = setup(stored());
-        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+        await compute.lookup(MICROVM_ID, new AbortController().signal);
         vmFile(compute, FILE);
 
         const read = await compute.output(cmdId);
@@ -430,7 +428,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       it('reads one stream', async () => {
         const { compute } = setup(stored());
-        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+        await compute.lookup(MICROVM_ID, new AbortController().signal);
         vmFile(compute, FILE);
 
         await expect(compute.output(cmdId, { stream: 'stderr' })).resolves.toMatchObject({
@@ -440,7 +438,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       it('reads on from its cursor, a line written half-way included once it is whole', async () => {
         const { compute } = setup(stored());
-        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+        await compute.lookup(MICROVM_ID, new AbortController().signal);
         const first = json(0, 1, 'one\n');
         const half = json(1, 1, 'two\n').slice(0, 10);
         const read = vmFile(compute, first + half, FILE.replace(json(1, 2, 'two\n'), json(1, 1, 'two\n')));
@@ -455,7 +453,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       it('waits for more with a timeout, until it ends', async () => {
         const { compute } = setup(stored());
-        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+        await compute.lookup(MICROVM_ID, new AbortController().signal);
         const timing = { ...EXEC_FILE_POLL };
         Object.assign(EXEC_FILE_POLL, { delay: 1 });
         vmFile(
@@ -476,7 +474,7 @@ describe('aws microvm compute from a prebuilt image', () => {
           ...stored(),
           GetMicrovmCommand: () => ({ microvmId: MICROVM_ID, state: 'TERMINATED' }),
         });
-        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+        await compute.lookup(MICROVM_ID, new AbortController().signal);
 
         await expect(compute.output(cmdId)).rejects.toThrow(
           'This sandbox has stopped, and its command output went with it.'
@@ -485,7 +483,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       it('refuses a command id that names no file of its own', async () => {
         const { compute } = setup(stored());
-        await compute.attach(MICROVM_ID, undefined, new AbortController().signal);
+        await compute.lookup(MICROVM_ID, new AbortController().signal);
         const sneaky = exec.CmdId.stringify({
           sandbox: MICROVM_ID,
           day: '2026/11/13',
