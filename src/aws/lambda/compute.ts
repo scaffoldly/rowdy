@@ -54,14 +54,14 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
   };
 
   // Lambda takes Timeout in whole seconds, 1 to 900, and MemorySize in whole MB, 128 to 10240.
-  override assert({ timeout, memory, meta }: Pick<ComputeSpec, 'timeout' | 'memory' | 'meta'>): void {
-    if (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 900_000) {
+  assert({ timeout, memory, meta }: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void {
+    if (timeout !== undefined && (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 900_000)) {
       throw new RangeError(`timeout must be whole seconds from 1000 to 900000 ms, got ${timeout}`);
     }
-    if (!Number.isInteger(memory) || memory < 128 || memory > 10240) {
+    if (memory !== undefined && (!Number.isInteger(memory) || memory < 128 || memory > 10240)) {
       throw new RangeError(`memory must be whole MB from 128 to 10240, got ${memory}`);
     }
-    Object.entries(meta).forEach(([key, value]) => {
+    Object.entries(meta ?? {}).forEach(([key, value]) => {
       if (typeof value !== 'string' || !TAG_KEY_REGEX.test(`${META_TAG}${key}`) || !TAG_VALUE_REGEX.test(value)) {
         throw new RangeError(`meta must be what AWS takes in a tag, got ${key}=${value}`);
       }
@@ -72,13 +72,8 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
     return new LambdaCompute(this, environment).create(spec, signal);
   }
 
-  async attach(
-    name: string,
-    meta: Record<string, string> | undefined,
-    environment: SandboxEnvironment,
-    signal: AbortSignal
-  ): Promise<LambdaCompute | undefined> {
-    return new LambdaCompute(this, environment).attach(name, meta, signal);
+  async lookup(name: string, environment: SandboxEnvironment, signal: AbortSignal): Promise<LambdaCompute | undefined> {
+    return new LambdaCompute(this, environment).lookup(name, signal);
   }
 
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.lambda' }) })
@@ -211,18 +206,14 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
     );
   }
 
-  async attach(sandboxId: string, meta: Record<string, string> = {}, signal: AbortSignal): Promise<this | undefined> {
-    const attached$ = this.lambda$.pipe(
+  async lookup(sandboxId: string, signal: AbortSignal): Promise<this | undefined> {
+    const found$ = this.lambda$.pipe(
       switchMap((lambda) => lambda.withArn(sandboxId)),
       catchError((error) => (isNotFound(error) ? EMPTY : throwError(() => error))),
       map((lambda) => {
-        const { Configuration, Tags } = lambda.Status;
-        // A value that isn't a string, like an undefined one, matches no sandbox.
-        const matches = Object.entries(meta).every(
-          ([key, value]) => typeof value === 'string' && Tags?.[`${META_TAG}${key}`] === value
-        );
+        const { Configuration } = lambda.Status;
         // Exec is refused on any other function, so a handle to one could never run a command.
-        if (Configuration?.Environment?.Variables?.ROWDY_SANDBOX !== 'true' || !matches) {
+        if (Configuration?.Environment?.Variables?.ROWDY_SANDBOX !== 'true') {
           throw new SandboxError(`Not a sandbox: ${sandboxId}`);
         }
         this.functionArn = lambda.State.FunctionArn;
@@ -234,7 +225,7 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
         iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
           switchMap(() => throwError(() => signal.reason))
         ),
-        attached$
+        found$
       ),
       { defaultValue: undefined }
     );

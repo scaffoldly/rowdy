@@ -19,7 +19,7 @@ export type ComputeSpec = {
   timeout: number;
   memory: number;
   env: Record<string, string>;
-  /** Kept with the sandbox, for `list` and `attach` to match. */
+  /** Kept with the sandbox, for `get`, `list` and `delete` to match. */
   meta: Record<string, string>;
   /** Images whose layer goes into the sandbox's, after rowdy's. */
   layersFrom: string[];
@@ -28,7 +28,7 @@ export type ComputeSpec = {
 };
 
 /**
- * One sandbox on a runtime: what its runtime's `create`, `attach` and `list` resolve to. Its fields say what it was when
+ * One sandbox on a runtime: what its runtime's `create`, `lookup` and `list` resolve to. Its fields say what it was when
  * last asked, and `metadata()` asks again.
  */
 export interface ISandboxCompute<R extends string = Runtime> extends Readonly<SandboxMetadata<R>> {
@@ -95,20 +95,18 @@ export interface ISandboxRuntime<R extends string, X = AwsOptions> {
   readonly runtime: R;
   /** Environment variables a sandbox has unless its options set them. */
   readonly env?: Record<string, string>;
-  /** Throws for a spec it can't run, before anything starts. */
-  assert?(spec: Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>): void;
+  /**
+   * Throws a `RangeError` for any of these it can't take, before anything starts: each one given. A create gives all of
+   * them; a lookup gives its `meta`.
+   */
+  assert(spec: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void;
   /** Resolves when a new sandbox is ready for a command. `signal` aborts the creation, and rejects with its reason. */
   create(spec: ComputeSpec, context: RuntimeContext<X>, signal: AbortSignal): Promise<ISandboxCompute<R>>;
   /**
    * Resolves with the sandbox by that name, or undefined when this runtime has none: a miss isn't an error, so its trace
-   * isn't one. Refuses one whose meta doesn't have every entry given. It may be one this runtime already holds.
+   * isn't one. It may be one this runtime already holds. Whether it's the caller's, by its `meta`, is rowdy's to say.
    */
-  attach(
-    name: string,
-    meta: Record<string, string> | undefined,
-    context: RuntimeContext<X>,
-    signal: AbortSignal
-  ): Promise<ISandboxCompute<R> | undefined>;
+  lookup(name: string, context: RuntimeContext<X>, signal: AbortSignal): Promise<ISandboxCompute<R> | undefined>;
   /** Every sandbox on this runtime, each as its fields say. `context.signal` aborts the listing. */
   list(context: RuntimeContext<X>): Promise<ISandboxCompute<R>[]>;
 }
@@ -221,8 +219,11 @@ export abstract class SandboxRuntime<R extends string, X = AwsOptions> implement
   abstract readonly runtime: R;
   /** Environment variables a sandbox has unless its options set them. */
   readonly env?: Record<string, string>;
-  /** Throws for a spec it can't run, before anything starts: a `RangeError` for a value outside what it takes. */
-  assert?(spec: Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>): void;
+  /**
+   * Throws a `RangeError` for any of these it can't take, before anything starts: each one given, such as a `meta` key or
+   * value its backend can't store. A create gives all of them; a lookup gives the string values of its `meta`.
+   */
+  abstract assert(spec: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void;
   /**
    * Makes a new sandbox from `spec`, and resolves with its compute once a command can run there, or, without
    * `spec.wait`, once it's being built. `context` is the caller's signal, `pollInterval` and log, with what this runtime
@@ -231,12 +232,11 @@ export abstract class SandboxRuntime<R extends string, X = AwsOptions> implement
   abstract create(spec: ComputeSpec, context: RuntimeContext<X>, signal: AbortSignal): Promise<ISandboxCompute<R>>;
   /**
    * Resolves with the compute of the sandbox named `name`, or undefined when this runtime has none: a miss isn't an
-   * error. Refuses, with a `SandboxError`, one whose meta doesn't have every entry of `meta`. It may be a compute this
-   * runtime already holds.
+   * error. It may be a compute this runtime already holds. Whether it's the caller's, by its `meta`, is rowdy's to say:
+   * a runtime doesn't check.
    */
-  abstract attach(
+  abstract lookup(
     name: string,
-    meta: Record<string, string> | undefined,
     context: RuntimeContext<X>,
     signal: AbortSignal
   ): Promise<ISandboxCompute<R> | undefined>;

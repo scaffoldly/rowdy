@@ -211,7 +211,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         const meta = options?.meta ?? {};
         const layersFrom = options?.layersFrom ?? [];
 
-        runtime.assert?.({ timeout, memory, env, meta });
+        runtime.assert({ timeout, memory, env, meta });
 
         // The same options reuse a function, and different ones share no env or config. No meta or layers hash as before.
         const suffix = computeHash(
@@ -298,6 +298,9 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       only === undefined ? Object.values(RUNTIMES) : [typeof only === 'object' ? only : RUNTIMES[only as Runtime]]
     ) as (ISandboxRuntime<N, object> | undefined)[];
     if (runtimes.some((runtime) => !runtime)) throw new SandboxError(`Not one of rowdy's runtimes: ${only}`);
+    // Its meta as each runtime takes it. A value that isn't a string matches no sandbox, so isn't a runtime's to refuse.
+    const strings = Object.fromEntries(Object.entries(meta ?? {}).filter(([, value]) => typeof value === 'string'));
+    runtimes.forEach((runtime) => runtime!.assert({ meta: strings }));
     const tries = runtimes.map((runtime) => ({ runtime: runtime!, prepared: SandboxImpl.prepare(runtime!, lookup) }));
     type Tried = { found?: SandboxImpl<N>; error?: unknown };
 
@@ -313,17 +316,26 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
               iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
                 switchMap(() => throwError(() => signal.reason))
               ),
-              defer(() => runtime.attach(name, meta, prepared.context, signal)).pipe(
+              defer(() => runtime.lookup(name, prepared.context, signal)).pipe(
                 // This runtime has none by that name.
                 filter((compute) => compute !== undefined),
-                switchMap(async (compute) => new SandboxImpl(runtime, prepared, compute, await compute.metadata()))
+                switchMap(async (compute) => {
+                  const metadata = await compute.metadata();
+                  // The caller's only if its meta has every entry given, whatever the runtime: a value that isn't a
+                  // string matches no sandbox.
+                  const owned = Object.entries(meta ?? {}).every(
+                    ([key, value]) => typeof value === 'string' && metadata.meta[key] === value
+                  );
+                  if (!owned) throw new SandboxError(`Not a sandbox: ${name}`);
+                  return new SandboxImpl(runtime, prepared, compute, metadata);
+                })
               )
             ).pipe(
               map((found): Tried => ({ found })),
               // This runtime has no sandbox by that name.
               defaultIfEmpty({} as Tried),
               catchError((error) => {
-                prepared.environment.log.debug('Sandbox Not Attached', { runtime: runtime.runtime, name, error });
+                prepared.environment.log.debug('Sandbox Not Found', { runtime: runtime.runtime, name, error });
                 return of<Tried>({ error });
               })
             );
@@ -381,6 +393,9 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         : [typeof runtime === 'object' ? runtime : RUNTIMES[runtime as Runtime]]
     ) as (ISandboxRuntime<N, object> | undefined)[];
     if (runtimes.some((each) => !each)) throw new SandboxError(`Not one of rowdy's runtimes: ${runtime}`);
+    // Its meta as each runtime takes it. A value that isn't a string matches no sandbox, so isn't a runtime's to refuse.
+    const strings = Object.fromEntries(Object.entries(meta).filter(([, value]) => typeof value === 'string'));
+    runtimes.forEach((each) => each!.assert({ meta: strings }));
 
     return lastValueFrom(
       race(

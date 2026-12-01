@@ -124,7 +124,7 @@ describe('sandbox', () => {
   beforeEach(() => {
     observe = jest.spyOn(LambdaFunction.prototype, 'observe').mockImplementation(deployed);
     // A get looks a name up on every runtime, and one a test doesn't set up hasn't got it.
-    jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(() => lastValueFrom(missing()));
+    jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(() => lastValueFrom(missing()));
     jest.spyOn(LambdaFunction.prototype, 'withArn').mockImplementation(missing);
     // Where a build is, as AWS would say for one that's done.
     [MicrovmCompute, LambdaCompute].forEach((compute) =>
@@ -524,7 +524,7 @@ describe('sandbox', () => {
       });
 
       it('takes logLevel on get too, for a process that never creates', async () => {
-        jest.spyOn(LambdaCompute.prototype, 'attach').mockImplementation(function (this: LambdaCompute) {
+        jest.spyOn(LambdaCompute.prototype, 'lookup').mockImplementation(function (this: LambdaCompute) {
           return Promise.resolve(this);
         });
 
@@ -741,7 +741,7 @@ describe('sandbox', () => {
       });
 
       it('stops one reached by get', async () => {
-        jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
+        jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(function (this: MicrovmCompute) {
           return Promise.resolve(this);
         });
         const controller = new AbortController();
@@ -1400,12 +1400,14 @@ describe('sandbox', () => {
         runtime: 'local.firecracker',
         contexts,
         env: { HOME: '/root' },
-        create: async ({ name, env }, context) => {
+        // Takes any meta: whose a sandbox is, rowdy says.
+        assert: () => undefined,
+        create: async ({ name, env, meta }, context) => {
           contexts.push(context);
           const compute: ISandboxCompute<'local.firecracker'> = {
             name: `${name}-${env.HOME!.slice(1)}`,
             runtime: 'local.firecracker',
-            meta: {},
+            meta,
             status: 'running',
             startedAt: new Date('2026-11-30T00:00:00Z'),
             stoppable: false,
@@ -1434,7 +1436,7 @@ describe('sandbox', () => {
           made.set(compute.name, compute);
           return compute;
         },
-        attach: async (name, _meta, context) => {
+        lookup: async (name, context) => {
           contexts.push(context);
           return made.get(name);
         },
@@ -1504,6 +1506,29 @@ describe('sandbox', () => {
           'status',
         ]);
       }
+    });
+
+    it("refuses another's sandbox by its meta, though its runtime never checks", async () => {
+      const runtime = local();
+      const { name } = await Sandbox.create({ runtime, name: 'vm', meta: { sub: 'github:1' } });
+
+      await expect(Sandbox.get({ name, runtime, meta: { sub: 'github:1' } })).resolves.toMatchObject({ name });
+      await expect(Sandbox.get({ name, runtime, meta: { sub: 'github:2' } })).rejects.toThrow(`Not a sandbox: ${name}`);
+      await expect(Sandbox.delete({ name, runtime, meta: { sub: 'github:2' } })).rejects.toThrow(
+        `Not a sandbox: ${name}`
+      );
+      // A value that isn't a string matches no sandbox, and isn't refused as malformed.
+      // @ts-expect-error A meta value is a string.
+      await expect(Sandbox.get({ name, runtime, meta: { sub: undefined } })).rejects.toThrow(`Not a sandbox: ${name}`);
+      expect((await Sandbox.list({ runtime, meta: { sub: 'github:2' } })).sandboxes).toEqual([]);
+    });
+
+    it("refuses a lookup's meta that a runtime can't store, before asking it", async () => {
+      const lookup = jest.spyOn(MicrovmRuntime.prototype, 'lookup');
+
+      await expect(Sandbox.get({ name: 'box', meta: { 'not a tag!': 'x' } })).rejects.toThrow(RangeError);
+      await expect(Sandbox.list({ meta: { 'not a tag!': 'x' } })).rejects.toThrow(RangeError);
+      expect(lookup).not.toHaveBeenCalled();
     });
 
     it('finds, lists and deletes on it, and only on it', async () => {
@@ -1719,7 +1744,7 @@ describe('sandbox', () => {
         if (failure) return Promise.reject(failure);
         return ready ? ready.then(() => imageArn.call(this)) : imageArn.call(this);
       });
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(imageArn);
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(imageArn);
       const stop = jest.spyOn(MicrovmCompute.prototype, 'stop').mockImplementation(function (this: MicrovmCompute) {
         return Promise.resolve(this);
       });
@@ -2208,7 +2233,7 @@ describe('sandbox', () => {
     });
 
     it('names the sandbox get looked up, and says what it found', async () => {
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(function (this: MicrovmCompute) {
         return Promise.resolve(this);
       });
       jest.spyOn(LambdaFunction.prototype, 'withArn').mockImplementation(missing);
@@ -2387,7 +2412,7 @@ describe('sandbox', () => {
 
     it('connects to a microvm by its name, when no function has it', async () => {
       withArn.mockImplementation(missing);
-      const attach = jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
+      const lookup = jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(function (this: MicrovmCompute) {
         return Promise.resolve(this);
       });
 
@@ -2395,7 +2420,7 @@ describe('sandbox', () => {
 
       expect(sandbox['compute']).toBeInstanceOf(MicrovmCompute);
       expect(sandbox.runtime).toBe('aws.microvm');
-      expect(attach).toHaveBeenCalledWith(FUNCTION_NAME, undefined, expect.any(AbortSignal));
+      expect(lookup).toHaveBeenCalledWith(FUNCTION_NAME, expect.any(AbortSignal));
     });
 
     it('connects to the sandbox without deploying', async () => {
@@ -2409,7 +2434,7 @@ describe('sandbox', () => {
     });
 
     it('finds the sandbox when the other runtime completes without one', async () => {
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockResolvedValue(undefined);
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockResolvedValue(undefined);
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME })) as SandboxImpl;
 
@@ -2418,7 +2443,7 @@ describe('sandbox', () => {
 
     it('is missing when every runtime completes without one', async () => {
       withArn.mockImplementation(missing);
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockResolvedValue(undefined);
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockResolvedValue(undefined);
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toMatchObject({
         name: 'ResourceNotFoundException',
@@ -2428,7 +2453,7 @@ describe('sandbox', () => {
 
     it("says another runtime's failure when one only completes without the sandbox", async () => {
       withArn.mockReturnValue(throwError(() => Object.assign(new Error('slow down'), { name: 'ThrottlingException' })));
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockResolvedValue(undefined);
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockResolvedValue(undefined);
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow('slow down');
     });
@@ -2438,13 +2463,13 @@ describe('sandbox', () => {
       const error = jest.spyOn(console, 'error').mockImplementation(() => {});
       withArn.mockImplementation(missing);
       // Found after the other runtime has missed, so its miss is traced to the end.
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(function (this: MicrovmCompute) {
         return lastValueFrom(timer(20).pipe(map(() => this)));
       });
 
       await Sandbox.get({ name: FUNCTION_NAME });
 
-      expect(error).not.toHaveBeenCalledWith(expect.stringMatching(/attach.*Outcome: error/));
+      expect(error).not.toHaveBeenCalledWith(expect.stringMatching(/lookup.*Outcome: error/));
     });
 
     it('is missing when no runtime has it', async () => {
@@ -2458,7 +2483,7 @@ describe('sandbox', () => {
 
     it("finds one runtime's sandbox when the other refuses the lookup", async () => {
       jest
-        .spyOn(MicrovmCompute.prototype, 'attach')
+        .spyOn(MicrovmCompute.prototype, 'lookup')
         .mockRejectedValue(Object.assign(new Error('denied'), { name: 'AccessDeniedException' }));
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME })) as SandboxImpl;
@@ -2469,7 +2494,7 @@ describe('sandbox', () => {
     it('says what refused the lookup, when no runtime has the sandbox', async () => {
       withArn.mockImplementation(missing);
       jest
-        .spyOn(MicrovmCompute.prototype, 'attach')
+        .spyOn(MicrovmCompute.prototype, 'lookup')
         .mockRejectedValue(Object.assign(new Error('denied'), { name: 'AccessDeniedException' }));
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow('denied');
@@ -2477,7 +2502,7 @@ describe('sandbox', () => {
 
     it("says another runtime's error over a denial", async () => {
       withArn.mockReturnValue(throwError(() => Object.assign(new Error('denied'), { name: 'AccessDeniedException' })));
-      jest.spyOn(MicrovmCompute.prototype, 'attach').mockRejectedValue(new Error(`Not a sandbox: ${FUNCTION_NAME}`));
+      jest.spyOn(MicrovmCompute.prototype, 'lookup').mockRejectedValue(new Error(`Not a sandbox: ${FUNCTION_NAME}`));
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow(`Not a sandbox: ${FUNCTION_NAME}`);
     });
@@ -2485,30 +2510,30 @@ describe('sandbox', () => {
     it('says the denial when the other runtime only misses', async () => {
       withArn.mockReturnValue(throwError(() => Object.assign(new Error('denied'), { name: 'AccessDeniedException' })));
       jest
-        .spyOn(MicrovmCompute.prototype, 'attach')
+        .spyOn(MicrovmCompute.prototype, 'lookup')
         .mockRejectedValue(Object.assign(new Error('gone'), { name: 'ResourceNotFoundException' }));
 
       await expect(Sandbox.get({ name: FUNCTION_NAME })).rejects.toThrow('denied');
     });
 
     it('looks only on the runtime asked for', async () => {
-      const attach = jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
+      const lookup = jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(function (this: MicrovmCompute) {
         return Promise.resolve(this);
       });
 
       const sandbox = (await Sandbox.get({ name: FUNCTION_NAME, runtime: 'aws.microvm' })) as SandboxImpl;
 
       expect(sandbox.runtime).toBe('aws.microvm');
-      expect(attach).toHaveBeenCalledWith(FUNCTION_NAME, undefined, expect.any(AbortSignal));
+      expect(lookup).toHaveBeenCalledWith(FUNCTION_NAME, expect.any(AbortSignal));
       expect(withArn).not.toHaveBeenCalled();
     });
 
     it.each([FUNCTION_ARN, 'sandbox/box', ''])('refuses %p, which is no name, before reaching AWS', async (name) => {
-      const attach = jest.spyOn(MicrovmCompute.prototype, 'attach');
+      const lookup = jest.spyOn(MicrovmCompute.prototype, 'lookup');
 
       await expect(Sandbox.get({ name })).rejects.toThrow(`Not a sandbox: ${name}`);
 
-      expect(attach).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
       expect(withArn).not.toHaveBeenCalled();
     });
 
@@ -2673,7 +2698,7 @@ describe('credentials', () => {
       this['image'].withArn(IMAGE);
       return Promise.resolve(this);
     });
-    jest.spyOn(MicrovmCompute.prototype, 'attach').mockImplementation(function (this: MicrovmCompute) {
+    jest.spyOn(MicrovmCompute.prototype, 'lookup').mockImplementation(function (this: MicrovmCompute) {
       seen.push(this['environment'].credentials);
       this['image'].withArn(IMAGE);
       return Promise.resolve(this);

@@ -132,13 +132,12 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
     return new MicrovmCompute(this, environment).create(spec, signal);
   }
 
-  async attach(
+  async lookup(
     name: string,
-    meta: Record<string, string> | undefined,
     environment: SandboxEnvironment,
     signal: AbortSignal
   ): Promise<MicrovmCompute | undefined> {
-    return new MicrovmCompute(this, environment).attach(name, meta, signal);
+    return new MicrovmCompute(this, environment).lookup(name, signal);
   }
 
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.microvm' }) })
@@ -259,17 +258,17 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
     );
   }
 
-  override assert({ timeout, memory, env, meta }: Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>): void {
-    if (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 28_800_000) {
+  assert({ timeout, memory, env, meta }: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void {
+    if (timeout !== undefined && (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 28_800_000)) {
       throw new RangeError(`timeout must be whole seconds from 1000 to 28800000 ms, got ${timeout}`);
     }
-    if (!(SANDBOX_MEMORY as readonly number[]).includes(memory)) {
+    if (memory !== undefined && !(SANDBOX_MEMORY as readonly number[]).includes(memory)) {
       throw new RangeError(`memory must be one of ${SANDBOX_MEMORY.join(', ')}, got ${memory}`);
     }
-    if (Object.keys(env).length > 50) {
+    if (env !== undefined && Object.keys(env).length > 50) {
       throw new RangeError(`env must have at most 50 variables, got ${Object.keys(env).length}`);
     }
-    Object.entries(meta).forEach(([key, value]) => {
+    Object.entries(meta ?? {}).forEach(([key, value]) => {
       if (typeof value !== 'string' || !TAG_KEY_REGEX.test(`${META_TAG}${key}`) || !TAG_VALUE_REGEX.test(value)) {
         throw new RangeError(`meta must be what AWS takes in a tag, got ${key}=${value}`);
       }
@@ -455,7 +454,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     );
   }
 
-  async attach(sandboxId: string, meta: Record<string, string> = {}, signal: AbortSignal): Promise<this | undefined> {
+  async lookup(sandboxId: string, signal: AbortSignal): Promise<this | undefined> {
     if (MICROVM_ID.test(sandboxId)) {
       return lastValueFrom(
         race(
@@ -469,11 +468,6 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
             // No record, or no sandbox bucket at all, is no sandbox here.
             catchError((error) => (error?.name === 'NoSuchKey' ? EMPTY : throwError(() => error))),
             map((record) => {
-              // A value that isn't a string, like an undefined one, matches no sandbox.
-              const matches = Object.entries(meta).every(
-                ([key, value]) => typeof value === 'string' && record.meta[key] === value
-              );
-              if (!matches) throw new SandboxError(`Not a sandbox: ${sandboxId}`);
               this.record = record;
               return this;
             })
@@ -500,11 +494,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
             )
           ),
           map(({ imageArn, Tags }) => {
-            // A value that isn't a string, like an undefined one, matches no sandbox.
-            const matches = Object.entries(meta).every(
-              ([key, value]) => typeof value === 'string' && Tags?.[`${META_TAG}${key}`] === value
-            );
-            if (Tags?.[COMPUTE_TAG] !== 'microvm' || !matches) {
+            // An image of the account's own, not a sandbox, has no compute tag.
+            if (Tags?.[COMPUTE_TAG] !== 'microvm') {
               throw new SandboxError(`Not a sandbox: ${sandboxId}`);
             }
             this.image.withArn(imageArn);
