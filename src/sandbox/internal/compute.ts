@@ -58,10 +58,10 @@ export interface ISandboxCompute<R extends string = Runtime> extends Readonly<Sa
   /** Resolves when the directory is there. */
   mkDir(path: string, signal: AbortSignal): Promise<void>;
   /**
-   * Resolves with the endpoint for `port`, or the runtime's own, and a token for that port only, which stops working at
-   * `expiresAt`.
+   * Resolves with the endpoint for `port`, or the runtime's own, and a token for that port only, which stops working
+   * `expiresIn` minutes from now.
    */
-  url(port: number | undefined, expiresAt: Date, signal: AbortSignal): Promise<SandboxUrl>;
+  url(port: number | undefined, expiresIn: number, signal: AbortSignal): Promise<SandboxUrl>;
 }
 
 /** One of `M`'s runtimes by name, with what that runtime adds. */
@@ -126,10 +126,18 @@ export abstract class SandboxCompute<
    * What's known of it, such as a listing's word on it: its fields until `metadata()` asks again. A subclass sets it,
    * and its `metadata()` keeps it up to date.
    */
-  protected snapshot: Partial<SandboxMetadata<R>> = {};
+  protected snapshot: Partial<SandboxMetadata<R>>;
 
-  /** `owner` is the runtime that made it, or found it, as its own class: `O`. */
-  protected constructor(protected readonly owner: O) {}
+  /**
+   * `owner` is the runtime that made it, or found it, as its own class: `O`. `opts` is what's known of it then: what its
+   * spec says, when it's made, or what a listing says.
+   */
+  protected constructor(
+    protected readonly owner: O,
+    opts: Partial<SandboxMetadata<R>> = {}
+  ) {
+    this.snapshot = opts;
+  }
 
   /** Its runtime's name. */
   get runtime(): R {
@@ -158,6 +166,14 @@ export abstract class SandboxCompute<
 
   get expiresAt(): Date | undefined {
     return this.snapshot.expiresAt;
+  }
+
+  get memory(): number | undefined {
+    return this.snapshot.memory;
+  }
+
+  get timeout(): number | undefined {
+    return this.snapshot.timeout;
   }
 
   /**
@@ -207,10 +223,11 @@ export abstract class SandboxCompute<
   abstract mkDir(path: string, signal: AbortSignal): Promise<void>;
   /**
    * Resolves with the endpoint for `port`, or the runtime's own without one, and a token that reaches that port and no
-   * other, which stops working at `expiresAt`, or as near after it as the runtime grants: the `expiresAt` it resolves
-   * with says. Rejects with a `SandboxError` for one it can't grant, and a runtime that serves no ports always does.
+   * other, which stops working `expiresIn` minutes from now, or as near to that as the runtime grants: the `expiresAt` it
+   * resolves with says. Rejects with a `SandboxError` for a port it can't serve, and a runtime that serves no ports
+   * always does.
    */
-  abstract url(port: number | undefined, expiresAt: Date, signal: AbortSignal): Promise<SandboxUrl>;
+  abstract url(port: number | undefined, expiresIn: number, signal: AbortSignal): Promise<SandboxUrl>;
 }
 
 /** Where sandboxes run, to extend. */

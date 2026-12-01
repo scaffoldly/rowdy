@@ -81,6 +81,8 @@ export const BUCKET_PREFIX = 'rowdy-sandboxes-';
 export const BUCKET_OWNER = { Key: 'rowdy:owner', Value: 'rowdy-sandboxes' };
 export const COMPUTE_TAG = 'run.rowdy.aws';
 export const TIMEOUT_TAG = 'run.rowdy.timeout';
+/** A sandbox image's memory, in MB. */
+export const MEMORY_TAG = 'run.rowdy.memory';
 
 /** How often a build is polled, in milliseconds. */
 export const POLL = { delay: 5000 };
@@ -453,6 +455,7 @@ export class MicrovmImage extends AwsResource {
                 'run.rowdy': 'aws',
                 [COMPUTE_TAG]: 'microvm',
                 [TIMEOUT_TAG]: `${this.Timeout.getValue() / 1000}`,
+                [MEMORY_TAG]: `${this.Memory.getValue()}`,
                 'run.rowdy.user.agent': this.environment.userAgent,
                 ...Object.fromEntries(
                   Object.entries(this.Meta.getValue()).map(([key, value]) => [`${META_TAG}${key}`, value])
