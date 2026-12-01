@@ -1,7 +1,7 @@
 import type { Writable } from 'stream';
 import type { Exec, ExecFinished, ExecOutput, ExecOutputOptions } from '../api/types';
 import type { CdkInstrumentationOptions, CdkOptions } from '../log';
-import type { ByName, Passed, SANDBOX_MEMORY, SandboxRuntime } from './internal/compute';
+import type { ByName, SANDBOX_MEMORY, WithRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
@@ -18,8 +18,11 @@ export type RowdyInstrumentationOptions = CdkInstrumentationOptions;
 
 /** What `create` takes on every runtime. What one runtime adds is its entry in `Runtimes`, or its own `X`. */
 export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions {
-  /** Where the sandbox runs: `aws.microvm`, the default, `aws.lambda`, or a runtime of the caller's own, passed itself. */
-  runtime?: R | SandboxRuntime<R, object>;
+  /**
+   * Where the sandbox runs: `aws.microvm`, the default, or `aws.lambda`. A runtime of the caller's own is passed itself,
+   * as `WithRuntime` types it.
+   */
+  runtime?: R;
   /** The container image to run. Defaults to `scaffoldly/sandbox`. */
   image?: string;
   /**
@@ -85,7 +88,16 @@ export type { AwsCredentials } from '../aws/credentials';
  */
 export { RowdyInstrumentation };
 export * from './core';
-export type { ComputeSpec, RuntimeContext, RuntimeLog, SandboxCompute, SandboxRuntime } from './internal/compute';
+export type {
+  ComputeSpec,
+  ISandboxCompute,
+  ISandboxRuntime,
+  RuntimeContext,
+  RuntimeLog,
+  WithRuntime,
+} from './internal/compute';
+/** What a runtime of the caller's own extends, or implements as ISandboxCompute and ISandboxRuntime. */
+export { SandboxCompute, SandboxRuntime } from './internal/compute';
 export type { ExecSpec } from '../routes';
 export type { ExecFinished, ExecFrame, ExecOutput, ExecOutputOptions } from '../api/types';
 /** A command's handle: `Exec.create` builds one from its frames, for a runtime's `exec`. */
@@ -125,7 +137,7 @@ export interface SandboxMetadata<R extends string = Runtime, T extends Date | st
 
 export interface SandboxListOptions<R extends string = Runtime> extends RowdyOptions {
   /** Only sandboxes on this runtime. Defaults to every one of rowdy's. */
-  runtime?: R | SandboxRuntime<R, object>;
+  runtime?: R;
   /** Only sandboxes whose `meta` has every one of these. */
   meta?: Record<string, string>;
   /** Aborts the listing. */
@@ -153,7 +165,7 @@ export interface SandboxLookup<R extends string = Runtime>
   /** Refuses a sandbox whose `meta` doesn't have every one of these. */
   meta?: Record<string, string>;
   /** Looks only on this runtime. Defaults to every one of rowdy's. */
-  runtime?: R | SandboxRuntime<R, object>;
+  runtime?: R;
 }
 
 export interface RunCommandParams {
@@ -212,8 +224,11 @@ export interface FileOptions {
 }
 
 export interface UrlOptions {
-  /** Minutes until the token stops working, 1 to 60. Defaults to 60. */
-  expiresIn?: number;
+  /**
+   * When the token stops working: 1 to 60 minutes from now, rounded up to a whole minute. Defaults to 60 minutes from
+   * now. The `expiresAt` it resolves with is the one granted.
+   */
+  expiresAt?: Date;
   signal?: AbortSignal;
 }
 
@@ -318,22 +333,22 @@ export interface SandboxPromise<R extends string = Runtime>
 export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
   /** Starts a new sandbox. */
   create<N extends string = keyof M & string, X extends object = M[keyof M]>(
-    options?: ByName<M, SandboxOptions<N>> | Passed<SandboxOptions<N>, N, X>
+    options?: ByName<M, SandboxOptions<N>> | WithRuntime<SandboxOptions<N>, N, X>
   ): SandboxPromise<N>;
   /** Connects to a sandbox that is already running. */
   get<N extends string = keyof M & string, X extends object = M[keyof M]>(
-    lookup: ByName<M, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
+    lookup: ByName<M, SandboxLookup<N>> | WithRuntime<SandboxLookup<N>, N, X>
   ): Promise<Sandbox<N>>;
   /** The sandboxes in this account and region. */
   list<N extends string = keyof M & string, X extends object = M[keyof M]>(
-    options?: ByName<M, SandboxListOptions<N>> | Passed<SandboxListOptions<N>, N, X>
+    options?: ByName<M, SandboxListOptions<N>> | WithRuntime<SandboxListOptions<N>, N, X>
   ): Promise<SandboxList<N>>;
   /**
    * Deletes a sandbox, as its own `delete` does, and resolves to it, or to undefined when there was none.
    * Refuses one whose `meta` doesn't have every entry given.
    */
   delete<N extends string = keyof M & string, X extends object = M[keyof M]>(
-    lookup: ByName<M, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
+    lookup: ByName<M, SandboxLookup<N>> | WithRuntime<SandboxLookup<N>, N, X>
   ): Promise<Sandbox<N> | undefined>;
 }
 

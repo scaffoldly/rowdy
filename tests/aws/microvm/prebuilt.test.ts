@@ -1,7 +1,14 @@
 import { lastValueFrom, of } from 'rxjs';
 import { Logger } from '../../../src';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
-import { EXEC_FILE_POLL, MicrovmCompute, POLL, PrebuiltRecord, TERMINATE_POLL } from '../../../src/aws/microvm/compute';
+import {
+  EXEC_FILE_POLL,
+  MicrovmCompute,
+  MicrovmRuntime,
+  POLL,
+  PrebuiltRecord,
+  TERMINATE_POLL,
+} from '../../../src/aws/microvm/compute';
 import { ComputeSpec, SandboxError } from '../../../src/sandbox/internal/compute';
 import type { TPulledImage } from '../../../src/api/types';
 import * as exec from '../../../src/aws/exec';
@@ -64,7 +71,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       loggerProvider: { getLogger: () => new Logger('test', { write: (line) => logged.push(line) }, 'info') },
       logLevel: 'info',
     });
-    const compute = new MicrovmCompute(environment);
+    const compute = new MicrovmCompute(new MicrovmRuntime(), environment);
     const sent: Sent[] = [];
     const vms: Record<string, string> = {};
     const defaults: Record<string, Handler> = {

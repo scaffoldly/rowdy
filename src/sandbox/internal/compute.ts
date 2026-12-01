@@ -31,7 +31,7 @@ export type ComputeSpec = {
  * One sandbox on a runtime: what its runtime's `create`, `attach` and `list` resolve to. Its fields say what it was when
  * last asked, and `metadata()` asks again.
  */
-export interface SandboxCompute<R extends string = Runtime> extends Readonly<SandboxMetadata<R>> {
+export interface ISandboxCompute<R extends string = Runtime> extends Readonly<SandboxMetadata<R>> {
   /** Whether `stop` works here, so an interrupt can use it. */
   readonly stoppable: boolean;
   /**
@@ -57,16 +57,22 @@ export interface SandboxCompute<R extends string = Runtime> extends Readonly<San
   readFile(path: string, range: FileRange, signal: AbortSignal): Promise<Buffer | null>;
   /** Resolves when the directory is there. */
   mkDir(path: string, signal: AbortSignal): Promise<void>;
-  /** Resolves with the endpoint for `port`, or the runtime's own, and a token for that port only, good for `minutes`. */
-  url(port: number | undefined, minutes: number, signal: AbortSignal): Promise<SandboxUrl>;
+  /**
+   * Resolves with the endpoint for `port`, or the runtime's own, and a token for that port only, which stops working at
+   * `expiresAt`.
+   */
+  url(port: number | undefined, expiresAt: Date, signal: AbortSignal): Promise<SandboxUrl>;
 }
 
 /** One of `M`'s runtimes by name, with what that runtime adds. */
 export type ByName<M, T extends { runtime?: unknown }> = {
   [N in keyof M & string]: Omit<T, 'runtime'> & { runtime?: N } & M[N];
 }[keyof M & string];
-/** A runtime of the caller's own, passed itself, with what it adds. */
-export type Passed<T, N extends string, X> = Omit<T, 'runtime'> & { runtime: SandboxRuntime<N, X> } & X;
+/**
+ * Options for a runtime of the caller's own, passed itself: what `T` takes, with the runtime as its `runtime`, and what
+ * the runtime adds, `X`.
+ */
+export type WithRuntime<T, N extends string, X> = Omit<T, 'runtime'> & { runtime: ISandboxRuntime<N, X> } & X;
 
 /** rowdy's log for a sandbox, at its `logLevel`, to its `loggerProvider`: a message, and attributes to go with it. */
 export type RuntimeLog = Pick<Logger, 'debug' | 'info' | 'warn' | 'error'>;
@@ -84,7 +90,7 @@ export type RuntimeContext<X = AwsOptions> = Readonly<X> & {
  * Where sandboxes run: rowdy's own, or one passed as `runtime` to `Sandbox.create`, `get`, `list` and `delete`, which
  * then trace and log it as they do rowdy's.
  */
-export interface SandboxRuntime<R extends string, X = AwsOptions> {
+export interface ISandboxRuntime<R extends string, X = AwsOptions> {
   /** Its name, which each of its sandboxes' `runtime` says. */
   readonly runtime: R;
   /** Environment variables a sandbox has unless its options set them. */
@@ -92,7 +98,7 @@ export interface SandboxRuntime<R extends string, X = AwsOptions> {
   /** Throws for a spec it can't run, before anything starts. */
   assert?(spec: Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>): void;
   /** Resolves when a new sandbox is ready for a command. `signal` aborts the creation, and rejects with its reason. */
-  create(spec: ComputeSpec, context: RuntimeContext<X>, signal: AbortSignal): Promise<SandboxCompute<R>>;
+  create(spec: ComputeSpec, context: RuntimeContext<X>, signal: AbortSignal): Promise<ISandboxCompute<R>>;
   /**
    * Resolves with the sandbox by that name, or undefined when this runtime has none: a miss isn't an error, so its trace
    * isn't one. Refuses one whose meta doesn't have every entry given. It may be one this runtime already holds.
@@ -102,7 +108,141 @@ export interface SandboxRuntime<R extends string, X = AwsOptions> {
     meta: Record<string, string> | undefined,
     context: RuntimeContext<X>,
     signal: AbortSignal
-  ): Promise<SandboxCompute<R> | undefined>;
+  ): Promise<ISandboxCompute<R> | undefined>;
   /** Every sandbox on this runtime, each as its fields say. `context.signal` aborts the listing. */
-  list(context: RuntimeContext<X>): Promise<SandboxCompute<R>[]>;
+  list(context: RuntimeContext<X>): Promise<ISandboxCompute<R>[]>;
+}
+
+/**
+ * A sandbox on a runtime, to extend: its fields are its `snapshot`, which it's made with, and which its `metadata()`
+ * keeps up to date.
+ */
+export abstract class SandboxCompute<
+  R extends string = Runtime,
+  O extends ISandboxRuntime<R, object> = ISandboxRuntime<R, AwsOptions>,
+> implements ISandboxCompute<R>
+{
+  /** Whether `stop` works here, so an interrupt can use it. */
+  abstract readonly stoppable: boolean;
+  /**
+   * What's known of it, such as a listing's word on it: its fields until `metadata()` asks again. A subclass sets it,
+   * and its `metadata()` keeps it up to date.
+   */
+  protected snapshot: Partial<SandboxMetadata<R>> = {};
+
+  /** `owner` is the runtime that made it, or found it, as its own class: `O`. */
+  protected constructor(protected readonly owner: O) {}
+
+  /** Its runtime's name. */
+  get runtime(): R {
+    return this.owner.runtime;
+  }
+
+  get name(): string {
+    return this.snapshot.name ?? '';
+  }
+
+  get meta(): Record<string, string> {
+    return this.snapshot.meta ?? {};
+  }
+
+  get status(): SandboxMetadata['status'] {
+    return this.snapshot.status ?? 'pending';
+  }
+
+  get reason(): string | undefined {
+    return this.snapshot.reason;
+  }
+
+  get startedAt(): Date | undefined {
+    return this.snapshot.startedAt;
+  }
+
+  get expiresAt(): Date | undefined {
+    return this.snapshot.expiresAt;
+  }
+
+  /**
+   * Starts the command and resolves with its handle, which `Exec.create` builds from the command's frames. The command
+   * is followed until it exits, or until `signal` aborts, which fails the handle's `frames` and `wait()`. Rejects at
+   * once for a `signal` that has already aborted, starting nothing.
+   */
+  abstract exec(spec: ExecSpec, signal: AbortSignal): Promise<Exec>;
+  /** Resolves with part of a command's output, by its `cmdId`, read back from wherever its runtime keeps it. */
+  abstract output(cmdId: string, options?: ExecOutputOptions): Promise<ExecOutput>;
+  /**
+   * Ends everything running in the sandbox, and resolves when nothing is left running. Safe to call more than once.
+   * Takes no signal: it's what an abort runs. A runtime that can't stop rejects with a `SandboxError`.
+   */
+  abstract stop(): Promise<this>;
+  /**
+   * Suspends the sandbox, keeping its memory, files and processes, and resolves once it's suspended, or has nothing to
+   * suspend. Safe to call more than once. A runtime that can't suspend rejects with a `SandboxError`.
+   */
+  abstract suspend(): Promise<this>;
+  /**
+   * Resumes a suspended sandbox, or starts a stopped one, and resolves once it's running. A runtime that can't rejects
+   * with a `SandboxError`.
+   */
+  abstract resume(): Promise<this>;
+  /**
+   * Removes the sandbox and whatever its runtime made for it, and resolves when it's gone. Safe to call more than once,
+   * and for one already gone.
+   */
+  abstract delete(): Promise<this>;
+  /** Asks its runtime what the sandbox is now, keeps the answer as its `snapshot`, and resolves with it. */
+  abstract metadata(): Promise<SandboxMetadata<R>>;
+  /**
+   * Writes `content` to `path`, replacing what was there, with `mode` if given, and resolves when it's written. A
+   * runtime without files rejects with a `SandboxError`.
+   */
+  abstract writeFile(path: string, content: Uint8Array, mode: number | undefined, signal: AbortSignal): Promise<void>;
+  /**
+   * Resolves with the bytes of `path` in `range`, no bytes from past its end, or null when it isn't there. A runtime
+   * without files rejects with a `SandboxError`.
+   */
+  abstract readFile(path: string, range: FileRange, signal: AbortSignal): Promise<Buffer | null>;
+  /**
+   * Makes the directory and its parents, and resolves when it's there, whether or not it was before. A runtime without
+   * files rejects with a `SandboxError`.
+   */
+  abstract mkDir(path: string, signal: AbortSignal): Promise<void>;
+  /**
+   * Resolves with the endpoint for `port`, or the runtime's own without one, and a token that reaches that port and no
+   * other, which stops working at `expiresAt`, or as near after it as the runtime grants: the `expiresAt` it resolves
+   * with says. Rejects with a `SandboxError` for one it can't grant, and a runtime that serves no ports always does.
+   */
+  abstract url(port: number | undefined, expiresAt: Date, signal: AbortSignal): Promise<SandboxUrl>;
+}
+
+/** Where sandboxes run, to extend. */
+export abstract class SandboxRuntime<R extends string, X = AwsOptions> implements ISandboxRuntime<R, X> {
+  /** Its name, which each of its sandboxes' `runtime` says, and which `Sandbox` refuses for a runtime not its own. */
+  abstract readonly runtime: R;
+  /** Environment variables a sandbox has unless its options set them. */
+  readonly env?: Record<string, string>;
+  /** Throws for a spec it can't run, before anything starts: a `RangeError` for a value outside what it takes. */
+  assert?(spec: Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>): void;
+  /**
+   * Makes a new sandbox from `spec`, and resolves with its compute once a command can run there, or, without
+   * `spec.wait`, once it's being built. `context` is the caller's signal, `pollInterval` and log, with what this runtime
+   * adds. `signal` aborts the creation, which rejects with its reason.
+   */
+  abstract create(spec: ComputeSpec, context: RuntimeContext<X>, signal: AbortSignal): Promise<ISandboxCompute<R>>;
+  /**
+   * Resolves with the compute of the sandbox named `name`, or undefined when this runtime has none: a miss isn't an
+   * error. Refuses, with a `SandboxError`, one whose meta doesn't have every entry of `meta`. It may be a compute this
+   * runtime already holds.
+   */
+  abstract attach(
+    name: string,
+    meta: Record<string, string> | undefined,
+    context: RuntimeContext<X>,
+    signal: AbortSignal
+  ): Promise<ISandboxCompute<R> | undefined>;
+  /**
+   * Resolves with the compute of every sandbox on this runtime, each with what the listing said of it as its fields.
+   * `context.signal` aborts the listing.
+   */
+  abstract list(context: RuntimeContext<X>): Promise<ISandboxCompute<R>[]>;
 }

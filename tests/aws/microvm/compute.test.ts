@@ -4,7 +4,7 @@ import { of } from 'rxjs';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import { CdkInstrumentation, Logger } from '../../../src/log';
 import { ExecFinished } from '../../../src/api/types';
-import { MicrovmCompute, POLL, TERMINATE_POLL } from '../../../src/aws/microvm/compute';
+import { MicrovmCompute, MicrovmRuntime, POLL, TERMINATE_POLL } from '../../../src/aws/microvm/compute';
 import { EXEC_STREAM, execFrame } from '../../../src/proxy/shell';
 import { EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT } from '../../../src/aws/microvm';
 import { ComputeSpec } from '../../../src/sandbox/internal/compute';
@@ -51,7 +51,7 @@ describe('aws microvm compute', () => {
     handlers: Record<string, Handler> = {},
     environment = new SandboxEnvironment()
   ): { compute: MicrovmCompute; sent: Sent[] } => {
-    const compute = new MicrovmCompute(environment);
+    const compute = new MicrovmCompute(new MicrovmRuntime(), environment);
     const sent: Sent[] = [];
     const defaults: Record<string, Handler> = {
       ListManagedMicrovmImagesCommand: () => ({ items: [{ imageArn: BASE_ARN, createdAt: new Date(1) }] }),
@@ -103,27 +103,27 @@ describe('aws microvm compute', () => {
     const valid = { timeout: 60_000, memory: 512, env: {}, meta: {} };
 
     it('allows what AWS allows', () => {
-      expect(() => MicrovmCompute.assert({ ...valid, timeout: 28_800_000, memory: 8192 })).not.toThrow();
+      expect(() => new MicrovmRuntime().assert({ ...valid, timeout: 28_800_000, memory: 8192 })).not.toThrow();
     });
 
     it.each([500, 1500, 28_801_000])('refuses a timeout of %d', (timeout) => {
-      expect(() => MicrovmCompute.assert({ ...valid, timeout })).toThrow('timeout must be whole seconds');
+      expect(() => new MicrovmRuntime().assert({ ...valid, timeout })).toThrow('timeout must be whole seconds');
     });
 
     it.each([128, 600, 10240])('refuses %d MB', (memory) => {
-      expect(() => MicrovmCompute.assert({ ...valid, memory })).toThrow('memory must be one of');
+      expect(() => new MicrovmRuntime().assert({ ...valid, memory })).toThrow('memory must be one of');
     });
 
     it('refuses more than 50 env variables', () => {
       const env = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`K${i}`, 'v']));
 
-      expect(() => MicrovmCompute.assert({ ...valid, env })).toThrow('at most 50');
+      expect(() => new MicrovmRuntime().assert({ ...valid, env })).toThrow('at most 50');
     });
 
     it.each<Record<string, string>>([{ 'a/b': 'x' }, { k: 'x'.repeat(257) }, { k: 'no#' }])(
       'refuses meta AWS would not tag: %j',
       (meta) => {
-        expect(() => MicrovmCompute.assert({ ...valid, meta })).toThrow('meta must be what AWS takes in a tag');
+        expect(() => new MicrovmRuntime().assert({ ...valid, meta })).toThrow('meta must be what AWS takes in a tag');
       }
     );
   });
@@ -917,7 +917,7 @@ describe('aws microvm compute', () => {
             CreateMicrovmAuthTokenCommand: () => ({ authToken: { 'X-aws-proxy-auth': 'sekrit-token-1' } }),
           });
 
-          const url = await compute.url(undefined, 30, signal);
+          const url = await compute.url(undefined, new Date(Date.now() + 30 * 60_000), signal);
 
           expect(url.headers['X-aws-proxy-auth']).toBe('sekrit-token-1');
           expect(lines.join('')).toContain('MicrovmCompute.url Completed');
@@ -933,7 +933,7 @@ describe('aws microvm compute', () => {
         const { compute, sent } = running();
         const before = Date.now();
 
-        const url = await compute.url(3000, 30, signal);
+        const url = await compute.url(3000, new Date(Date.now() + 30 * 60_000), signal);
 
         expect(input(sent, 'CreateMicrovmAuthTokenCommand')).toEqual({
           microvmIdentifier: 'mvm-1',
@@ -951,7 +951,7 @@ describe('aws microvm compute', () => {
       it('starts the VM like a command would', async () => {
         const { compute, sent } = running();
 
-        await compute.url(8080, 60, signal);
+        await compute.url(8080, new Date(Date.now() + 60 * 60_000), signal);
 
         expect(sent.map(({ name }) => name)).toContain('RunMicrovmCommand');
       });
@@ -959,7 +959,7 @@ describe('aws microvm compute', () => {
       it("is rowdy's own port without one", async () => {
         const { compute, sent } = running();
 
-        const url = await compute.url(undefined, 60, signal);
+        const url = await compute.url(undefined, new Date(Date.now() + 60 * 60_000), signal);
 
         expect(input(sent, 'CreateMicrovmAuthTokenCommand')).toMatchObject({ allowedPorts: [{ port: HOOKS_PORT }] });
         expect(url.headers['X-aws-proxy-port']).toBe(`${HOOKS_PORT}`);
@@ -968,17 +968,31 @@ describe('aws microvm compute', () => {
       it.each([0, 65536, 80.5])('refuses port %p, before reaching AWS', async (port) => {
         const { compute, sent } = running();
 
-        await expect(compute.url(port, 60, signal)).rejects.toThrow(`Not a port this sandbox can serve: ${port}`);
+        await expect(compute.url(port, new Date(Date.now() + 60 * 60_000), signal)).rejects.toThrow(
+          `Not a port this sandbox can serve: ${port}`
+        );
         expect(sent).toEqual([]);
       });
 
-      it.each([0, 61, 1.5])('refuses a token for %p minutes, before reaching AWS', async (minutes) => {
+      it.each([
+        ['now', new Date()],
+        ['past an hour from now', new Date(Date.now() + 61 * 60_000)],
+        ['in the past', new Date(Date.now() - 5 * 60_000)],
+        ['never', new Date(NaN)],
+      ])('refuses a token that stops working %s, before reaching AWS', async (_, expiresAt) => {
         const { compute, sent } = running();
 
-        await expect(compute.url(8080, minutes, signal)).rejects.toThrow(
-          `expiresIn is 1 to 60 minutes, not ${minutes}`
-        );
+        await expect(compute.url(8080, expiresAt, signal)).rejects.toThrow('expiresAt is 1 to 60 minutes from now');
         expect(sent).toEqual([]);
+      });
+
+      it('rounds a token up to a whole minute, and says when it stops working', async () => {
+        const { compute, sent } = running();
+
+        const url = await compute.url(3000, new Date(Date.now() + 29.5 * 60_000), signal);
+
+        expect(input(sent, 'CreateMicrovmAuthTokenCommand')).toMatchObject({ expirationInMinutes: 30 });
+        expect(Math.round((url.expiresAt.getTime() - Date.now()) / 60_000)).toBe(30);
       });
     });
 
