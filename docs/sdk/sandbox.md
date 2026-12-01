@@ -247,7 +247,8 @@ const page = await fetch(url, { headers });
 - **`headers`:** send both with every request. `X-aws-proxy-auth` is the token and `X-aws-proxy-port` the port.
   There's no way in without them, so a plain browser link needs a proxy that adds them.
 - **`expiresAt`:** when the token stops working, 1 to 60 minutes from now, rounded up to a whole minute, and 60
-  minutes from now by default. The `expiresAt` it resolves with is the one granted. Ask again for a new one.
+  minutes from now by default. A time sooner is held to 1 minute, a later one to 60, and one that isn't a valid
+  date to 60. The `expiresAt` it resolves with is the one granted. Ask again for a new one.
 - **Refused requests:** AWS answers with a 403 and a plain-text body, never a 401:
   `Request missing authentication` for no token or one that isn't a token, `Token authentication failed` once it has
   expired, and `Access to port denied` for a token to another port. Ask `url()` again on an expired one. AWS takes a

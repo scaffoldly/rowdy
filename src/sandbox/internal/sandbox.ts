@@ -122,6 +122,8 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   reason?: string;
   startedAt?: Date;
   expiresAt?: Date;
+  memory?: number;
+  timeout?: number;
 
   // A sandbox is made once its runtime has it, from its compute and what its runtime first said of it.
   private constructor(
@@ -444,7 +446,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
 
   // Its fields, not its environment and clients.
   toJSON(): SandboxMetadata<R, string> {
-    const { name, runtime, meta, status, reason, startedAt, expiresAt } = this;
+    const { name, runtime, meta, status, reason, startedAt, expiresAt, memory, timeout } = this;
     return {
       name,
       runtime,
@@ -453,13 +455,15 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       reason,
       startedAt: startedAt?.toISOString(),
       expiresAt: expiresAt?.toISOString(),
+      memory,
+      timeout,
     };
   }
 
   // What console.log and util.inspect show: its fields, as toJSON's, without node:util, which a Worker may lack.
   [Symbol.for('nodejs.util.inspect.custom')](): SandboxMetadata<R> {
-    const { name, runtime, meta, status, reason, startedAt, expiresAt } = this;
-    return { name, runtime, meta, status, reason, startedAt, expiresAt };
+    const { name, runtime, meta, status, reason, startedAt, expiresAt, memory, timeout } = this;
+    return { name, runtime, meta, status, reason, startedAt, expiresAt, memory, timeout };
   }
 
   runCommand(cmd: string, args?: string[], options?: RunCommandOptions): Promise<CommandFinished>;
@@ -818,7 +822,16 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   async delete(): Promise<this> {
     return lastValueFrom(
       defer(() => this.compute.delete()).pipe(
-        map(() => this.update({ name: this.name, runtime: this.runtime, meta: this.meta, status: 'deleted' }))
+        map(() =>
+          this.update({
+            name: this.name,
+            runtime: this.runtime,
+            meta: this.meta,
+            memory: this.memory,
+            timeout: this.timeout,
+            status: 'deleted',
+          })
+        )
       )
     ).catch((error) => {
       throw humanize(error);
@@ -826,8 +839,8 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   }
 
   /** Takes what its runtime answered as its fields. */
-  private update({ name, meta, status, reason, startedAt, expiresAt }: SandboxMetadata<string>): this {
-    return Object.assign(this, { name, meta, status, reason, startedAt, expiresAt });
+  private update({ name, meta, status, reason, startedAt, expiresAt, memory, timeout }: SandboxMetadata<string>): this {
+    return Object.assign(this, { name, meta, status, reason, startedAt, expiresAt, memory, timeout });
   }
 
   // Ctrl+C would otherwise end this process and leave the VM running, and billing, until its timeout.

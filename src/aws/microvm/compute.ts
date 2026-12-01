@@ -76,7 +76,7 @@ import { AwsClientLog } from '../logger';
 import { CmdId, execOf, execOutput, execRead, framesOf } from '../exec';
 import { EXEC_FILES, EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT } from './hooks';
 import { concurrency } from '../../concurrency';
-import { BUCKET_OWNER, BUCKET_PREFIX, COMPUTE_TAG, MicrovmImage, POLL, TIMEOUT_TAG } from './index';
+import { BUCKET_OWNER, BUCKET_PREFIX, COMPUTE_TAG, MEMORY_TAG, MicrovmImage, POLL, TIMEOUT_TAG } from './index';
 
 const DEAD: ReadonlyArray<string> = ['TERMINATING', 'TERMINATED'];
 
@@ -106,6 +106,8 @@ export type PrebuiltRecord = {
   meta: Record<string, string>;
   /** In milliseconds. */
   timeout: number;
+  /** In MB; a record from before it was kept hasn't it. */
+  memory?: number;
   imageArn: string;
   imageVersion: string;
   bucket: string;
@@ -129,7 +131,8 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
   override readonly env = {};
 
   async create(spec: ComputeSpec, environment: SandboxEnvironment, signal: AbortSignal): Promise<MicrovmCompute> {
-    return new MicrovmCompute(this, environment).create(spec, signal);
+    const { name, meta, memory, timeout } = spec;
+    return new MicrovmCompute(this, environment, undefined, { name, meta, memory, timeout }).create(spec, signal);
   }
 
   async lookup(
@@ -190,6 +193,8 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
                   name: record.microvmId,
                   runtime: 'aws.microvm',
                   meta: record.meta,
+                  memory: record.memory,
+                  timeout: record.timeout,
                   status: !live ? 'stopped' : ASLEEP.includes(live.state!) ? 'suspended' : 'running',
                   startedAt: live ? startedAt : undefined,
                   expiresAt: live ? new Date(startedAt.getTime() + LIFETIME * 1000) : undefined,
@@ -222,6 +227,8 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
                             .filter(([key]) => key.startsWith(META_TAG))
                             .map(([key, value]) => [key.slice(META_TAG.length), value])
                         ),
+                        memory: Tags?.[MEMORY_TAG] ? Number(Tags[MEMORY_TAG]) : undefined,
+                        timeout: Tags?.[TIMEOUT_TAG] ? Number(Tags[TIMEOUT_TAG]) * 1000 : undefined,
                         status: state?.endsWith('FAILED')
                           ? 'failed'
                           : !latestActiveImageVersion || state?.endsWith('ING')
@@ -300,10 +307,9 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     owner: MicrovmRuntime,
     private environment: SandboxEnvironment,
     listed?: { record?: PrebuiltRecord; imageArn?: string },
-    snapshot?: SandboxMetadata<'aws.microvm'>
+    snapshot?: Partial<SandboxMetadata<'aws.microvm'>>
   ) {
-    super(owner);
-    if (snapshot) this.snapshot = snapshot;
+    super(owner, snapshot);
     this.record = listed?.record;
     if (listed?.imageArn) this.image.withArn(listed.imageArn);
   }
@@ -406,6 +412,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
                   name,
                   meta,
                   timeout,
+                  memory,
                   imageArn,
                   imageVersion,
                   bucket,
@@ -704,18 +711,9 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return lastValueFrom(throwError(() => new SandboxError(`Not a port this sandbox can serve: ${port}`)));
     }
-    // AWS grants a token for whole minutes, 1 to 60.
-    const minutes = Math.ceil((expiresAt.getTime() - Date.now()) / 60_000);
-    if (!(minutes >= 1 && minutes <= 60)) {
-      return lastValueFrom(
-        throwError(
-          () =>
-            new SandboxError(
-              `expiresAt is 1 to 60 minutes from now, not ${Number.isNaN(minutes) ? expiresAt : `${minutes} minutes`}`
-            )
-        )
-      );
-    }
+    // AWS grants a token for whole minutes, 1 to 60: a time outside that is held to it, and one that isn't a time is 60.
+    const asked = Math.ceil(((expiresAt instanceof Date ? expiresAt.getTime() : NaN) - Date.now()) / 60_000);
+    const minutes = Number.isNaN(asked) ? 60 : Math.min(Math.max(asked, 1), 60);
     return lastValueFrom(
       defer(() => this.vm()).pipe(
         switchMap(({ microvmId, endpoint }) =>
@@ -860,6 +858,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
               name: this.sandboxId,
               runtime: 'aws.microvm',
               meta: this.record!.meta,
+              memory: this.record!.memory,
+              timeout: this.record!.timeout,
               status: !live ? 'stopped' : ASLEEP.includes(state!) ? 'suspended' : 'running',
               startedAt: live ? startedAt : undefined,
               expiresAt: live ? new Date(startedAt!.getTime() + LIFETIME * 1000) : undefined,
@@ -886,6 +886,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
                   .filter(([key]) => key.startsWith(META_TAG))
                   .map(([key, value]) => [key.slice(META_TAG.length), value])
               ),
+              memory: tags?.[MEMORY_TAG] ? Number(tags[MEMORY_TAG]) : undefined,
+              timeout: tags?.[TIMEOUT_TAG] ? Number(tags[TIMEOUT_TAG]) * 1000 : undefined,
               startedAt: live?.startedAt,
               expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
             };
@@ -927,7 +929,13 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         defer(() => this.stop()).pipe(
           switchMap(() => this.s3.send(new DeleteObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))),
           map(() => {
-            this.snapshot = { name: this.name, runtime: 'aws.microvm', meta: this.meta, status: 'deleted' };
+            this.snapshot = {
+              ...this.snapshot,
+              status: 'deleted',
+              reason: undefined,
+              startedAt: undefined,
+              expiresAt: undefined,
+            };
             return this;
           })
         )
@@ -938,7 +946,13 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         switchMap(() => this.image.delete()),
         last(),
         map(() => {
-          this.snapshot = { name: this.name, runtime: 'aws.microvm', meta: this.meta, status: 'deleted' };
+          this.snapshot = {
+            ...this.snapshot,
+            status: 'deleted',
+            reason: undefined,
+            startedAt: undefined,
+            expiresAt: undefined,
+          };
           return this;
         })
       )

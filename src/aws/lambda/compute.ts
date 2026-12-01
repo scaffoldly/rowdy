@@ -69,7 +69,8 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
   }
 
   async create(spec: ComputeSpec, environment: SandboxEnvironment, signal: AbortSignal): Promise<LambdaCompute> {
-    return new LambdaCompute(this, environment).create(spec, signal);
+    const { name, meta, memory, timeout } = spec;
+    return new LambdaCompute(this, environment, undefined, { name, meta, memory, timeout }).create(spec, signal);
   }
 
   async lookup(name: string, environment: SandboxEnvironment, signal: AbortSignal): Promise<LambdaCompute | undefined> {
@@ -85,7 +86,7 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
       // Only a function deployed as a sandbox runs commands.
       filter(({ Environment: env }) => env?.Variables?.ROWDY_SANDBOX === 'true'),
       mergeMap(
-        ({ FunctionArn, FunctionName, State }) =>
+        ({ FunctionArn, FunctionName, State, MemorySize, Timeout }) =>
           from(lambda.send(new ListTagsCommand({ Resource: FunctionArn }))).pipe(
             map(({ Tags }) => {
               // As listed: its function is found by its ARN when it's first used.
@@ -93,6 +94,8 @@ export class LambdaRuntime extends SandboxRuntime<'aws.lambda', AwsOptions> {
                 name: FunctionName!,
                 runtime: 'aws.lambda',
                 status: State === 'Failed' ? 'failed' : State === 'Pending' ? 'pending' : 'running',
+                memory: MemorySize,
+                timeout: Timeout === undefined ? undefined : Timeout * 1000,
                 meta: Object.fromEntries(
                   Object.entries(Tags ?? {})
                     .filter(([key]) => key.startsWith(META_TAG))
@@ -132,10 +135,9 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
     owner: LambdaRuntime,
     environment: SandboxEnvironment,
     private functionArn?: string,
-    snapshot?: SandboxMetadata<'aws.lambda'>
+    snapshot?: Partial<SandboxMetadata<'aws.lambda'>>
   ) {
-    super(owner);
-    if (snapshot) this.snapshot = snapshot;
+    super(owner, snapshot);
     const { log, signal, name, version, credentials } = environment;
     this.credentials = credentials;
     this.lambda$ = defer(() => Promise.all([import('./index'), import('./image')])).pipe(
@@ -296,7 +298,7 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
     const status$ = this.lambda$.pipe(
       map((lambda): SandboxMetadata<'aws.lambda'> => {
         const { Configuration, Tags } = lambda.Status;
-        const { State, StateReason } = Configuration ?? {};
+        const { State, StateReason, MemorySize, Timeout } = Configuration ?? {};
         return {
           name: this.sandboxId,
           runtime: 'aws.lambda',
@@ -307,6 +309,8 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
           ),
           status: State === 'Failed' ? 'failed' : State === 'Pending' ? 'pending' : 'running',
           ...(State === 'Failed' ? { reason: StateReason } : {}),
+          memory: MemorySize,
+          timeout: Timeout === undefined ? undefined : Timeout * 1000,
         };
       })
     );
@@ -320,7 +324,13 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
         switchMap((lambda) => (lambda.State.FunctionArn ? lambda.delete() : of(lambda))),
         last(),
         map(() => {
-          this.snapshot = { name: this.name, runtime: 'aws.lambda', meta: this.meta, status: 'deleted' };
+          this.snapshot = {
+            ...this.snapshot,
+            status: 'deleted',
+            reason: undefined,
+            startedAt: undefined,
+            expiresAt: undefined,
+          };
           return this;
         })
       )

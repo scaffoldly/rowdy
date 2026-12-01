@@ -129,6 +129,10 @@ export interface SandboxMetadata<R extends string = Runtime, T extends Date | st
   status: 'pending' | 'running' | 'suspended' | 'stopped' | 'failed' | 'deleted';
   /** Why the build failed, as AWS says. */
   reason?: string;
+  /** Memory in megabytes, as it was made with, where its runtime says. */
+  memory?: number;
+  /** Milliseconds, as it was made with, where its runtime says: what `timeout` means is the runtime's. */
+  timeout?: number;
   /** When the microVM that's up started. */
   startedAt?: T;
   /** When AWS ends the microVM that's up, 8 hours after it started, suspended or not. */
@@ -225,8 +229,8 @@ export interface FileOptions {
 
 export interface UrlOptions {
   /**
-   * When the token stops working: 1 to 60 minutes from now, rounded up to a whole minute. Defaults to 60 minutes from
-   * now. The `expiresAt` it resolves with is the one granted.
+   * When the token stops working: 1 to 60 minutes from now, rounded up to a whole minute. Sooner is held to 1 minute, later
+   * to 60, and a time that isn't one, or none, is 60. The `expiresAt` it resolves with is the one granted.
    */
   expiresAt?: Date;
   signal?: AbortSignal;

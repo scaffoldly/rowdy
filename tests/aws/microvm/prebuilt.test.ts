@@ -231,6 +231,7 @@ describe('aws microvm compute from a prebuilt image', () => {
         name: 'box-abcde',
         meta: { sub: 'github:1' },
         timeout: 300_000,
+        memory: 1024,
         startedAt: STARTED.toISOString(),
       });
     });
@@ -272,6 +273,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       name: 'box-abcde',
       meta: { sub: 'github:1' },
       timeout: 300_000,
+      memory: 2048,
       imageArn: `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:prebuilt`,
       imageVersion: '1',
       bucket: 'rowdy-sandboxes-abc',
@@ -351,7 +353,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       const { compute } = setup({ ...stored(), GetMicrovmCommand: () => vm });
       await compute.lookup(MICROVM_ID, new AbortController().signal);
 
-      expect(await compute.metadata()).toMatchObject({ name: MICROVM_ID, status });
+      expect(await compute.metadata()).toMatchObject({ name: MICROVM_ID, status, memory: 2048, timeout: 300_000 });
     });
 
     it("can't resume once its VM has ended", async () => {

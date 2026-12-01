@@ -126,10 +126,18 @@ export abstract class SandboxCompute<
    * What's known of it, such as a listing's word on it: its fields until `metadata()` asks again. A subclass sets it,
    * and its `metadata()` keeps it up to date.
    */
-  protected snapshot: Partial<SandboxMetadata<R>> = {};
+  protected snapshot: Partial<SandboxMetadata<R>>;
 
-  /** `owner` is the runtime that made it, or found it, as its own class: `O`. */
-  protected constructor(protected readonly owner: O) {}
+  /**
+   * `owner` is the runtime that made it, or found it, as its own class: `O`. `opts` is what's known of it then: what its
+   * spec says, when it's made, or what a listing says.
+   */
+  protected constructor(
+    protected readonly owner: O,
+    opts: Partial<SandboxMetadata<R>> = {}
+  ) {
+    this.snapshot = opts;
+  }
 
   /** Its runtime's name. */
   get runtime(): R {
@@ -158,6 +166,14 @@ export abstract class SandboxCompute<
 
   get expiresAt(): Date | undefined {
     return this.snapshot.expiresAt;
+  }
+
+  get memory(): number | undefined {
+    return this.snapshot.memory;
+  }
+
+  get timeout(): number | undefined {
+    return this.snapshot.timeout;
   }
 
   /**

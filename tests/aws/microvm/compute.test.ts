@@ -971,15 +971,19 @@ describe('aws microvm compute', () => {
       });
 
       it.each([
-        ['now', new Date()],
-        ['past an hour from now', new Date(Date.now() + 61 * 60_000)],
-        ['in the past', new Date(Date.now() - 5 * 60_000)],
-        ['never', new Date(NaN)],
-      ])('refuses a token that stops working %s, before reaching AWS', async (_, expiresAt) => {
+        ['now', new Date(), 1],
+        ['in the past', new Date(Date.now() - 5 * 60_000), 1],
+        ['past an hour from now', new Date(Date.now() + 61 * 60_000), 60],
+        ['a day from now', new Date(Date.now() + 86_400_000), 60],
+        ['at an invalid date', new Date(NaN), 60],
+        ['at a time that is not a Date', '2026-12-01T00:00:00Z', 60],
+      ])('holds a token asked to stop working %s to %i minutes', async (_, expiresAt, minutes) => {
         const { compute, sent } = running();
 
-        await expect(compute.url(8080, expiresAt, signal)).rejects.toThrow('expiresAt is 1 to 60 minutes from now');
-        expect(sent).toEqual([]);
+        const url = await compute.url(8080, expiresAt as Date, signal);
+
+        expect(input(sent, 'CreateMicrovmAuthTokenCommand')).toMatchObject({ expirationInMinutes: minutes });
+        expect(Math.round((url.expiresAt.getTime() - Date.now()) / 60_000)).toBe(minutes);
       });
 
       it('rounds a token up to a whole minute, and says when it stops working', async () => {
@@ -1116,6 +1120,24 @@ describe('aws microvm compute', () => {
           startedAt: STARTED,
           expiresAt: new Date(STARTED.getTime() + 28_800_000),
         });
+      });
+
+      it("says its memory and timeout from the image's tags", async () => {
+        const { compute } = running({
+          GetMicrovmImageCommand: () => ({
+            state: 'CREATED',
+            latestActiveImageVersion: '1.0',
+            tags: { 'run.rowdy.memory': '2048', 'run.rowdy.timeout': '600' },
+          }),
+        });
+
+        expect(await status(compute)).toMatchObject({ memory: 2048, timeout: 600_000 });
+      });
+
+      it('says no memory for an image from before it was tagged', async () => {
+        const { compute } = running();
+
+        expect(await status(compute)).toMatchObject({ memory: undefined, timeout: 600_000 });
       });
 
       it("says its meta from the image's tags", async () => {
@@ -1473,12 +1495,25 @@ describe('aws microvm compute', () => {
       });
     });
 
-    it('records the timeout on the image', async () => {
+    it('records the timeout and memory on the image', async () => {
       const { compute, sent } = setup();
 
       await create(compute);
 
-      expect(input(sent, 'CreateMicrovmImageCommand').tags).toMatchObject({ 'run.rowdy.timeout': '60' });
+      expect(input(sent, 'CreateMicrovmImageCommand').tags).toMatchObject({
+        'run.rowdy.timeout': '60',
+        'run.rowdy.memory': '1024',
+      });
+    });
+
+    it('knows its name, meta, memory and timeout from its spec, as its runtime makes it', async () => {
+      jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
+        return Promise.resolve(this);
+      });
+
+      const compute = await new MicrovmRuntime().create(SPEC, new SandboxEnvironment(), new AbortController().signal);
+
+      expect([compute.name, compute.meta, compute.memory, compute.timeout]).toEqual(['sandbox-box', {}, 1024, 60_000]);
     });
 
     it('keeps meta on the image as tags', async () => {

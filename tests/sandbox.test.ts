@@ -1402,12 +1402,14 @@ describe('sandbox', () => {
         env: { HOME: '/root' },
         // Takes any meta: whose a sandbox is, rowdy says.
         assert: () => undefined,
-        create: async ({ name, env, meta }, context) => {
+        create: async ({ name, env, meta, memory, timeout }, context) => {
           contexts.push(context);
           const compute: ISandboxCompute<'local.firecracker'> = {
             name: `${name}-${env.HOME!.slice(1)}`,
             runtime: 'local.firecracker',
             meta,
+            memory,
+            timeout,
             status: 'running',
             startedAt: new Date('2026-11-30T00:00:00Z'),
             stoppable: false,
@@ -1472,6 +1474,8 @@ describe('sandbox', () => {
         name: sandbox.name,
         runtime: 'local.firecracker',
         meta: {},
+        memory: 512,
+        timeout: 900_000,
         status: 'running',
         startedAt: '2026-11-30T00:00:00.000Z',
       });
@@ -1482,12 +1486,14 @@ describe('sandbox', () => {
 
     it('copies as its fields alone, by spread, Object.assign or structuredClone, created or listed', async () => {
       const runtime = local();
-      const sandbox = await Sandbox.create({ runtime, name: 'box' });
+      const sandbox = await Sandbox.create({ runtime, name: 'box', memory: 2048, timeout: 60_000 });
       const [listed] = (await Sandbox.list({ runtime })).sandboxes;
       const fields = {
         name: sandbox.name,
         runtime: 'local.firecracker',
         meta: {},
+        memory: 2048,
+        timeout: 60_000,
         status: 'running',
         startedAt: new Date('2026-11-30T00:00:00Z'),
       };
@@ -1498,13 +1504,16 @@ describe('sandbox', () => {
         expect(structuredClone(each)).toEqual(fields);
         expect(Object.keys(each).sort()).toEqual([
           'expiresAt',
+          'memory',
           'meta',
           'name',
           'reason',
           'runtime',
           'startedAt',
           'status',
+          'timeout',
         ]);
+        expect(JSON.parse(JSON.stringify(each))).toMatchObject({ memory: 2048, timeout: 60_000 });
       }
     });
 
@@ -2256,6 +2265,8 @@ describe('sandbox', () => {
                   FunctionName: 'sandbox-a',
                   FunctionArn: 'arn:a',
                   Environment: { Variables: { ROWDY_SANDBOX: 'true' } },
+                  MemorySize: 4096,
+                  Timeout: 900,
                 },
                 {
                   FunctionName: 'sandbox-b',
@@ -2266,8 +2277,9 @@ describe('sandbox', () => {
             }
           : { Tags: {} }) as never);
 
-      await Sandbox.list({ runtime: 'aws.lambda' });
+      const { sandboxes } = await Sandbox.list({ runtime: 'aws.lambda' });
 
+      expect(sandboxes.find(({ name }) => name === 'sandbox-a')).toMatchObject({ memory: 4096, timeout: 900_000 });
       expect(await attributes('SandboxImpl.list')).toMatchObject({
         'rowdy.sandbox.runtime': 'aws.lambda',
         'rowdy.sandbox.count': 2,
@@ -2421,6 +2433,19 @@ describe('sandbox', () => {
       expect(sandbox['compute']).toBeInstanceOf(MicrovmCompute);
       expect(sandbox.runtime).toBe('aws.microvm');
       expect(lookup).toHaveBeenCalledWith(FUNCTION_NAME, expect.any(AbortSignal));
+    });
+
+    it("says a function's memory, and its timeout in milliseconds", async () => {
+      jest.spyOn(LambdaCompute.prototype, 'metadata').mockRestore();
+      withArn.mockImplementation(function (this: LambdaFunction): Observable<LambdaFunction> {
+        this.State.FunctionArn = FUNCTION_ARN;
+        this['_status'] = {
+          Configuration: { Environment: { Variables: { ROWDY_SANDBOX: 'true' } }, MemorySize: 2048, Timeout: 60 },
+        };
+        return of(this);
+      });
+
+      await expect(Sandbox.get({ name: FUNCTION_NAME })).resolves.toMatchObject({ memory: 2048, timeout: 60_000 });
     });
 
     it('connects to the sandbox without deploying', async () => {
