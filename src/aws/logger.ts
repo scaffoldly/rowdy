@@ -1,4 +1,4 @@
-import { SmithyClientLogger } from '@scaffoldly/rowdy-cdk';
+import { Logger, SmithyClientLogger } from '@scaffoldly/rowdy-cdk';
 
 const COMMANDS = {
   describe: /^Describe/,
@@ -25,5 +25,16 @@ const NAMES = [
 export abstract class AwsClientLogger extends SmithyClientLogger {
   constructor() {
     super({ commands: COMMANDS, names: NAMES });
+  }
+}
+
+/** An AwsClientLogger for an object that can't extend it, logging to what `log` gives. */
+export class AwsClientLog extends AwsClientLogger {
+  constructor(private readonly logger: () => Logger) {
+    super();
+  }
+
+  get log(): Logger {
+    return this.logger();
   }
 }

@@ -75,10 +75,18 @@ import {
   ATTR_URL_PORT,
 } from './semconv';
 import { humanize } from '../../aws/errors';
-import { LambdaCompute } from '../../aws/lambda/compute';
-import { MicrovmCompute } from '../../aws/microvm/compute';
+import { LambdaRuntime } from '../../aws/lambda/compute';
+import { MicrovmRuntime } from '../../aws/microvm/compute';
 import { EXEC_STREAM } from '../../proxy/frames';
-import { ByName, DEFAULTS, Passed, RuntimeContext, SandboxCompute, SandboxError, SandboxRuntime } from './compute';
+import {
+  ByName,
+  DEFAULTS,
+  ISandboxCompute,
+  ISandboxRuntime,
+  WithRuntime,
+  RuntimeContext,
+  SandboxError,
+} from './compute';
 import { SandboxPromiseImpl } from './create';
 import { Credentials } from '../../aws/credentials';
 import { DeleteRoleCommand, DeleteRolePolicyCommand, IAMClient, paginateListRoles } from '@aws-sdk/client-iam';
@@ -93,9 +101,9 @@ export const computeHash = (template: string): string => {
   return [...String(hash)].map((digit) => ALPHANUMS[digit.charCodeAt(0) % ALPHANUMS.length]).join('');
 };
 
-const RUNTIMES: Record<Runtime, SandboxRuntime<string, object>> = {
-  'aws.lambda': LambdaCompute,
-  'aws.microvm': MicrovmCompute,
+const RUNTIMES: Record<Runtime, ISandboxRuntime<string, object>> = {
+  'aws.lambda': new LambdaRuntime(),
+  'aws.microvm': new MicrovmRuntime(),
 };
 
 /** What a sandbox's runtime is handed: its environment, and what its runtime gets of it. */
@@ -105,7 +113,7 @@ type Prepared = { environment: SandboxEnvironment; context: RuntimeContext<objec
 export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   readonly runtime: R;
   private environment: SandboxEnvironment;
-  private compute: SandboxCompute<R>;
+  private compute: ISandboxCompute<R>;
   // Its fields, as its runtime said when last asked, or as its listing said: its only own enumerable properties, so a
   // spread, Object.assign or structuredClone copies them and nothing of its environment or clients.
   name!: string;
@@ -117,9 +125,9 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
 
   // A sandbox is made once its runtime has it, from its compute and what its runtime first said of it.
   private constructor(
-    runtime: SandboxRuntime<R, object>,
+    runtime: ISandboxRuntime<R, object>,
     { environment }: Prepared,
-    compute: SandboxCompute<R>,
+    compute: ISandboxCompute<R>,
     metadata: SandboxMetadata<string>
   ) {
     this.runtime = runtime.runtime;
@@ -142,11 +150,11 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
    * runtime adds.
    */
   private static prepare(
-    runtime: SandboxRuntime<string, object>,
+    runtime: ISandboxRuntime<string, object>,
     given: object & Pick<SandboxOptions<string>, 'logLevel' | 'loggerProvider' | 'pollInterval' | 'signal'>
   ): Prepared {
     const { logLevel, loggerProvider, pollInterval, signal } = given;
-    const aws = Object.values<SandboxRuntime<string, object>>(RUNTIMES).includes(runtime);
+    const aws = Object.values<ISandboxRuntime<string, object>>(RUNTIMES).includes(runtime);
     // rowdy's runtimes are AWS's: their credentials are shared and renewed halfway to expiration.
     const { credentials } = given as AwsOptions;
     const shared = aws && credentials ? new Credentials(credentials) : undefined;
@@ -181,14 +189,14 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     }),
   })
   static create<N extends string = Runtime, X extends object = AwsOptions>(
-    options?: ByName<Runtimes, SandboxOptions<N>> | Passed<SandboxOptions<N>, N, X>
+    options?: ByName<Runtimes, SandboxOptions<N>> | WithRuntime<SandboxOptions<N>, N, X>
   ): SandboxPromiseImpl<N> {
     // A name is one of rowdy's runtimes; a runtime of the caller's own is passed itself.
-    const runtime: SandboxRuntime<N, object> | undefined =
+    const runtime: ISandboxRuntime<N, object> | undefined =
       typeof options?.runtime === 'object'
         ? options.runtime
         : // A name is one of rowdy's, whose R is that name.
-          (RUNTIMES[(options?.runtime ?? 'aws.microvm') as Runtime] as SandboxRuntime<N, object> | undefined);
+          (RUNTIMES[(options?.runtime ?? 'aws.microvm') as Runtime] as ISandboxRuntime<N, object> | undefined);
     if (!runtime) throw new SandboxError(`Not one of rowdy's runtimes: ${options?.runtime}`);
     const prepared = SandboxImpl.prepare(runtime, options ?? {});
     const { signal } = prepared.environment;
@@ -281,14 +289,14 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     }),
   })
   static async get<N extends string = Runtime, X extends object = AwsOptions>(
-    lookup: ByName<Runtimes, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
+    lookup: ByName<Runtimes, SandboxLookup<N>> | WithRuntime<SandboxLookup<N>, N, X>
   ): Promise<SandboxImpl<N>> {
     const { name, meta, runtime: only } = lookup;
     // A sandbox's name doesn't say its runtime, so the sandbox is whichever of rowdy's runtimes has it.
     // A name is one of rowdy's, whose R is that name.
     const runtimes = (
       only === undefined ? Object.values(RUNTIMES) : [typeof only === 'object' ? only : RUNTIMES[only as Runtime]]
-    ) as (SandboxRuntime<N, object> | undefined)[];
+    ) as (ISandboxRuntime<N, object> | undefined)[];
     if (runtimes.some((runtime) => !runtime)) throw new SandboxError(`Not one of rowdy's runtimes: ${only}`);
     const tries = runtimes.map((runtime) => ({ runtime: runtime!, prepared: SandboxImpl.prepare(runtime!, lookup) }));
     type Tried = { found?: SandboxImpl<N>; error?: unknown };
@@ -355,13 +363,13 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
   }))
   @Attributes({
     // Without one, every runtime.
-    args: (options?: SandboxListOptions<string>) => ({
+    args: (options?: SandboxListOptions<string> | WithRuntime<SandboxListOptions<string>, string, object>) => ({
       'rowdy.sandbox.runtime': typeof options?.runtime === 'object' ? options.runtime.runtime : options?.runtime,
     }),
     result: ({ sandboxes }: SandboxList<string>) => ({ 'rowdy.sandbox.count': sandboxes.length }),
   })
   static async list<N extends string = Runtime, X extends object = AwsOptions>(
-    options: ByName<Runtimes, SandboxListOptions<N>> | Passed<SandboxListOptions<N>, N, X> = {}
+    options: ByName<Runtimes, SandboxListOptions<N>> | WithRuntime<SandboxListOptions<N>, N, X> = {}
   ): Promise<SandboxList<N>> {
     const { runtime, meta = {}, signal } = options;
     // A listed sandbox outlives the listing: its signal aborts the listing, never the sandboxes.
@@ -371,7 +379,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       runtime === undefined
         ? Object.values(RUNTIMES)
         : [typeof runtime === 'object' ? runtime : RUNTIMES[runtime as Runtime]]
-    ) as (SandboxRuntime<N, object> | undefined)[];
+    ) as (ISandboxRuntime<N, object> | undefined)[];
     if (runtimes.some((each) => !each)) throw new SandboxError(`Not one of rowdy's runtimes: ${runtime}`);
 
     return lastValueFrom(
@@ -644,7 +652,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    return this.compute.url(port, options?.expiresIn ?? 60, signal).catch((error) => {
+    return this.compute.url(port, options?.expiresAt ?? new Date(Date.now() + 60 * 60_000), signal).catch((error) => {
       throw humanize(error);
     });
   }
@@ -746,7 +754,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     result: (deleted?: SandboxMetadata<string>) => ({ 'rowdy.sandbox.status': deleted?.status }),
   })
   static async delete<N extends string = Runtime, X extends object = AwsOptions>(
-    lookup: ByName<Runtimes, SandboxLookup<N>> | Passed<SandboxLookup<N>, N, X>
+    lookup: ByName<Runtimes, SandboxLookup<N>> | WithRuntime<SandboxLookup<N>, N, X>
   ): Promise<SandboxImpl<N> | undefined> {
     const sandbox = await SandboxImpl.get(lookup).catch((error) => {
       // Deleted already, or never made. A sandbox the lookup refuses still rejects.
@@ -757,7 +765,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     // Only rowdy's AWS runtimes make a role.
     if (
       typeof lookup.runtime === 'object' &&
-      !Object.values<SandboxRuntime<string, object>>(RUNTIMES).includes(lookup.runtime)
+      !Object.values<ISandboxRuntime<string, object>>(RUNTIMES).includes(lookup.runtime)
     ) {
       return undefined;
     }
