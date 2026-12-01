@@ -229,10 +229,10 @@ export interface FileOptions {
 
 export interface UrlOptions {
   /**
-   * When the token stops working: 1 to 60 minutes from now, rounded up to a whole minute. Sooner is held to 1 minute, later
-   * to 60, and a time that isn't one, or none, is 60. The `expiresAt` it resolves with is the one granted.
+   * Minutes until the token stops working, 1 to 60, rounded up to a whole minute. Less is held to 1, more to 60, and a
+   * value that isn't a number, or none, is 60. The `expiresAt` it resolves with is when the token granted stops working.
    */
-  expiresAt?: Date;
+  expiresIn?: number;
   signal?: AbortSignal;
 }
 

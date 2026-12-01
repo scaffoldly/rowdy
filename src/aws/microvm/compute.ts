@@ -707,13 +707,13 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
 
   // A token for the port, the hooks port's runs any command as root.
   @Redact((url: SandboxUrl) => ({ ...url, headers: '[redacted]' }))
-  async url(port: number = HOOKS_PORT, expiresAt: Date, signal: AbortSignal): Promise<SandboxUrl> {
+  async url(port: number = HOOKS_PORT, expiresIn: number, signal: AbortSignal): Promise<SandboxUrl> {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return lastValueFrom(throwError(() => new SandboxError(`Not a port this sandbox can serve: ${port}`)));
     }
-    // AWS grants a token for whole minutes, 1 to 60: a time outside that is held to it, and one that isn't a time is 60.
-    const asked = Math.ceil(((expiresAt instanceof Date ? expiresAt.getTime() : NaN) - Date.now()) / 60_000);
-    const minutes = Number.isNaN(asked) ? 60 : Math.min(Math.max(asked, 1), 60);
+    // AWS grants a token for whole minutes, 1 to 60: a number outside that is held to it, and one that isn't a number is 60.
+    const minutes =
+      typeof expiresIn === 'number' && !Number.isNaN(expiresIn) ? Math.min(Math.max(Math.ceil(expiresIn), 1), 60) : 60;
     return lastValueFrom(
       defer(() => this.vm()).pipe(
         switchMap(({ microvmId, endpoint }) =>

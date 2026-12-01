@@ -240,15 +240,15 @@ port and no other.
 ```ts
 await sandbox.runCommand({ cmd: 'npx', args: ['serve', '-l', '3000'], detached: true });
 
-const { url, headers, expiresAt } = await sandbox.url(3000, { expiresAt: new Date(Date.now() + 30 * 60_000) });
+const { url, headers, expiresAt } = await sandbox.url(3000, { expiresIn: 30 });
 const page = await fetch(url, { headers });
 ```
 
 - **`headers`:** send both with every request. `X-aws-proxy-auth` is the token and `X-aws-proxy-port` the port.
   There's no way in without them, so a plain browser link needs a proxy that adds them.
-- **`expiresAt`:** when the token stops working, 1 to 60 minutes from now, rounded up to a whole minute, and 60
-  minutes from now by default. A time sooner is held to 1 minute, a later one to 60, and one that isn't a valid
-  date to 60. The `expiresAt` it resolves with is the one granted. Ask again for a new one.
+- **`expiresIn`:** minutes the token works, 1 to 60, rounded up to a whole minute, and 60 by default. Less is held
+  to 1, more to 60, and a value that isn't a number to 60. The `expiresAt` it resolves with is when the token
+  granted stops working. Ask again for a new one.
 - **Refused requests:** AWS answers with a 403 and a plain-text body, never a 401:
   `Request missing authentication` for no token or one that isn't a token, `Token authentication failed` once it has
   expired, and `Access to port denied` for a token to another port. Ask `url()` again on an expired one. AWS takes a

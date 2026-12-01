@@ -1377,11 +1377,9 @@ describe('sandbox', () => {
       const sandbox = await Sandbox.create();
 
       await sandbox.url();
-      await sandbox.url(3000, { expiresAt: new Date(Date.now() + 5 * 60_000) });
+      await sandbox.url(3000, { expiresIn: 5 });
 
-      expect(
-        url.mock.calls.map(([port, expiresAt]) => [port, Math.round((expiresAt.getTime() - Date.now()) / 60_000)])
-      ).toEqual([
+      expect(url.mock.calls.map(([port, expiresIn]) => [port, expiresIn])).toEqual([
         [undefined, 60],
         [3000, 5],
       ]);

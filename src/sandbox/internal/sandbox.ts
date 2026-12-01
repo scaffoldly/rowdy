@@ -671,7 +671,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    return this.compute.url(port, options?.expiresAt ?? new Date(Date.now() + 60 * 60_000), signal).catch((error) => {
+    return this.compute.url(port, options?.expiresIn ?? 60, signal).catch((error) => {
       throw humanize(error);
     });
   }
