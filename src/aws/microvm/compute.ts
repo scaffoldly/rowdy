@@ -16,13 +16,7 @@ import {
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { paginateGetResources, ResourceGroupsTaggingAPIClient } from '@aws-sdk/client-resource-groups-tagging-api';
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  paginateListObjectsV2,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
   catchError,
   concat,
@@ -169,31 +163,28 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
         toArray(),
         map((tagged) => new Map(tagged))
       ),
-      // Without a sandbox bucket, there are no sandboxes started from a prebuilt image.
-      ownedBucket(s3, log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
-        switchMap((Bucket) =>
-          from(paginateListObjectsV2({ client: s3 }, { Bucket, Prefix: RECORDS })).pipe(
-            concatMap(({ Contents = [] }) => Contents),
-            mergeMap(
-              ({ Key }) =>
-                from(s3.send(new GetObjectCommand({ Bucket, Key }))).pipe(
-                  switchMap(({ Body }) => Body!.transformToString()),
-                  map((text) => JSON.parse(text) as PrebuiltRecord)
-                ),
-              concurrency()
-            )
-          )
-        ),
-        toArray()
-      ),
     ]).pipe(
-      switchMap(([vms, images, tagged, records]) =>
+      switchMap(([vms, images, tagged]) =>
         merge(
-          from(records).pipe(
-            map((record) => {
-              const live = vms.find(
-                ({ microvmId, state }) => microvmId === record.microvmId && state && !DEAD.includes(state)
-              );
+          // A sandbox started from a prebuilt image is its one live VM, its record kept by the VM's id: so only a live VM
+          // not on a sandbox's own image is looked for, and none without a sandbox bucket.
+          ownedBucket(s3, log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
+            switchMap((Bucket) =>
+              from(vms).pipe(
+                filter(({ state, imageArn }) => !!state && !DEAD.includes(state) && !tagged.has(imageArn!)),
+                mergeMap(
+                  ({ microvmId, state }) =>
+                    defer(() => s3.send(new GetObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))).pipe(
+                      switchMap(({ Body }) => Body!.transformToString()),
+                      map((text) => ({ record: JSON.parse(text) as PrebuiltRecord, state: state! })),
+                      // A VM with no record isn't a sandbox.
+                      catchError((error) => (error?.name === 'NoSuchKey' ? EMPTY : throwError(() => error)))
+                    ),
+                  concurrency()
+                )
+              )
+            ),
+            map(({ record, state }) => {
               const startedAt = new Date(record.startedAt);
               // As listed: its VM, by its record.
               return new MicrovmCompute(
@@ -206,9 +197,9 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
                   meta: record.meta,
                   memory: record.memory,
                   timeout: record.timeout,
-                  status: !live ? 'stopped' : ASLEEP.includes(live.state!) ? 'suspended' : 'running',
-                  startedAt: live ? startedAt : undefined,
-                  expiresAt: live ? new Date(startedAt.getTime() + LIFETIME * 1000) : undefined,
+                  status: ASLEEP.includes(state) ? 'suspended' : 'running',
+                  startedAt,
+                  expiresAt: new Date(startedAt.getTime() + LIFETIME * 1000),
                 }
               );
             })

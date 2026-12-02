@@ -1048,15 +1048,14 @@ describe('sandbox', () => {
                 Key: `sandboxes/${(record as { microvmId: string }).microvmId}.json`,
               })),
             });
-          case 'GetObjectCommand':
-            return Promise.resolve({
-              Body: {
-                transformToString: async () =>
-                  JSON.stringify(
-                    (records ?? []).find((r) => command.input.Key?.includes((r as { microvmId: string }).microvmId))
-                  ),
-              },
-            });
+          case 'GetObjectCommand': {
+            const record = (records ?? []).find((r) =>
+              command.input.Key?.includes((r as { microvmId: string }).microvmId)
+            );
+            return record
+              ? Promise.resolve({ Body: { transformToString: async () => JSON.stringify(record) } })
+              : Promise.reject(Object.assign(new Error('missing'), { name: 'NoSuchKey' }));
+          }
           default:
             return Promise.reject(new Error(`unexpected ${command.constructor.name}`));
         }
@@ -1099,6 +1098,45 @@ describe('sandbox', () => {
           expiresAt: new Date(STARTED.getTime() + 28_800_000),
         },
       ]);
+    });
+
+    it("reads only a live VM's record, by its id, and lists no record that has outlived its VM", async () => {
+      const ENDED = { ...RECORD, microvmId: 'microvm-99999999-2222-3333-4444-555555555555' };
+      const send = buckets([RECORD, ENDED]);
+      microvms().mockImplementation(((command: { constructor: { name: string } }) =>
+        Promise.resolve(
+          command.constructor.name === 'ListMicrovmsCommand'
+            ? {
+                items: [
+                  { microvmId: RECORD.microvmId, imageArn: RECORD.imageArn, state: 'RUNNING', startedAt: STARTED },
+                  { microvmId: ENDED.microvmId, imageArn: RECORD.imageArn, state: 'TERMINATED', startedAt: STARTED },
+                  { microvmId: 'microvm-not-rowdy', imageArn: RECORD.imageArn, state: 'RUNNING', startedAt: STARTED },
+                ],
+              }
+            : { items: [] }
+        )) as never);
+
+      const found = await (await Sandbox.list({ runtime: 'aws.microvm' })).toArray();
+
+      expect(found.map(({ name }) => name)).toEqual([RECORD.microvmId]);
+      const sent = send.mock.calls.map(
+        ([command]) => command as { constructor: { name: string }; input: { Key?: string } }
+      );
+      expect(sent.map(({ constructor }) => constructor.name)).not.toContain('ListObjectsV2Command');
+      expect(
+        sent.filter(({ constructor }) => constructor.name === 'GetObjectCommand').map(({ input }) => input.Key)
+      ).toEqual([`sandboxes/${RECORD.microvmId}.json`, 'sandboxes/microvm-not-rowdy.json']);
+    });
+
+    it("reads no record for a VM on a sandbox's own image", async () => {
+      const send = buckets([RECORD]);
+      microvms();
+
+      await Sandbox.list({ runtime: 'aws.microvm' });
+
+      expect(send.mock.calls.map(([command]) => (command as object).constructor.name)).not.toContain(
+        'GetObjectCommand'
+      );
     });
 
     it('says a suspended VM is suspended', async () => {
