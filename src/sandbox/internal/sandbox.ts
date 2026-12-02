@@ -65,7 +65,7 @@ import { SandboxEnvironment } from './environment';
 import { Attributes, maskUrl, Redact, Trace } from '../../log';
 import { ATTR_CONTAINER_IMAGE_NAME, ATTR_FILE_PATH, ATTR_FILE_SIZE, ATTR_URL_FULL, ATTR_URL_PORT } from './semconv';
 import { humanize } from '../../aws/errors';
-import { SandboxUrlImpl } from '../url';
+import { SandboxUrlImpl } from './url';
 import { LambdaRuntime } from '../../aws/lambda/compute';
 import { MicrovmRuntime } from '../../aws/microvm/compute';
 import { EXEC_STREAM } from '../../proxy/frames';

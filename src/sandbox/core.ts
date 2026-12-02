@@ -12,4 +12,4 @@ export { describeError, humanize, OUT_OF_REQUESTS, type ErrorDescription } from 
 /** What a frame's `stream` says: a runtime's `exec` builds its frames with these. */
 export { EXEC_STREAM } from '../proxy/frames';
 /** A sandbox's URL, which proxies a request with its headers for a client that can't set them: in a Worker or in Node. */
-export { SandboxUrlImpl, type StoredSandboxUrl } from './url';
+export { SandboxUrlImpl } from './internal/url';

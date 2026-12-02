@@ -1,11 +1,8 @@
 /* eslint-disable no-restricted-globals -- a Worker loads this: routes.ts's URI brings fs, path and the rest, and WHATWG URL is all it has. */
 import { SpanStatusCode, trace } from '@opentelemetry/api';
-import type { Sandbox, SandboxUrl } from '.';
-import { HOOKS_PORT } from '../aws/microvm/hooks';
-import { ATTR_URL_PORT } from './internal/semconv';
-
-/** A `SandboxUrl`'s fields as a host keeps them: JSON gives `expiresAt` back as a string. */
-export type StoredSandboxUrl = Omit<SandboxUrl, 'expiresAt' | 'proxy'> & { expiresAt: Date | string };
+import type { Sandbox, SandboxUrl } from '..';
+import { HOOKS_PORT } from '../../aws/microvm/hooks';
+import { ATTR_URL_PORT } from './semconv';
 
 // One connection's, never forwarded either way.
 const HOP_BY_HOP = [
@@ -27,28 +24,59 @@ const TEXT = { 'content-type': 'text/plain; charset=utf-8' };
 
 /**
  * A sandbox's URL for one port: its endpoint, the headers that let a request through, and when they stop working. Its
- * fields are its only own enumerable properties, so JSON keeps them and nothing else, and
- * `new SandboxUrlImpl(JSON.parse(stored))` makes it again, in a Worker or in Node. Given its sandbox, as `url()` gives
- * it, it renews its headers once they expire; made again from JSON, it has none to ask.
+ * fields are its only own enumerable properties, so JSON keeps them and nothing else: its sandbox's name and runtime
+ * among them, never the sandbox. Given its sandbox, as `url()` gives it, it renews its headers once they expire.
+ * `new SandboxUrlImpl(JSON.parse(stored))` makes it again with no sandbox to ask, and `SandboxUrl.fromJSON` with it.
  */
 export class SandboxUrlImpl implements SandboxUrl {
   url: string;
   headers: Record<string, string>;
   expiresAt: Date;
+  readonly name?: string;
+  readonly runtime?: string;
+  readonly meta?: Record<string, string>;
   // One renewal for every request that finds it expired at once.
   private renewal?: Promise<void>;
 
   constructor(
-    { url, headers, expiresAt }: StoredSandboxUrl,
-    private readonly sandbox?: Pick<Sandbox<string>, 'url'>
+    {
+      url,
+      headers,
+      expiresAt,
+      name,
+      runtime,
+      meta,
+    }: Omit<SandboxUrl<Date | string>, 'proxy' | 'toJSON'> & {
+      name?: string;
+      runtime?: string;
+      meta?: Record<string, string>;
+    },
+    private readonly sandbox?: Pick<Sandbox<string>, 'url' | 'name' | 'runtime' | 'meta'>
   ) {
     this.url = url;
     this.headers = { ...headers };
     this.expiresAt = new Date(expiresAt);
+    // Which sandbox it's for, kept with it, for `SandboxUrl.fromJSON` to find it again by.
+    if (sandbox?.name ?? name) this.name = sandbox?.name ?? name;
+    if (sandbox?.runtime ?? runtime) this.runtime = sandbox?.runtime ?? runtime;
+    if (sandbox?.meta ?? meta) this.meta = { ...(sandbox?.meta ?? meta) };
     Object.defineProperties(this, {
       sandbox: { enumerable: false },
       renewal: { enumerable: false, writable: true, value: undefined },
     });
+  }
+
+  toJSON(): ReturnType<SandboxUrl['toJSON']> {
+    const { url, headers, expiresAt, name, runtime, meta } = this;
+    // An invalid date's is null, which comes back as one long expired.
+    return {
+      url,
+      headers,
+      expiresAt: expiresAt.toJSON(),
+      ...(name && { name }),
+      ...(runtime && { runtime }),
+      ...(meta && { meta }),
+    };
   }
 
   /**

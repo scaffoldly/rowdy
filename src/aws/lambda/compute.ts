@@ -349,7 +349,7 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
     throw new SandboxError('files are not implemented on runtime aws.lambda');
   }
 
-  async url(): Promise<Omit<SandboxUrl, 'proxy'>> {
+  async url(): Promise<Omit<SandboxUrl, 'proxy' | 'toJSON'>> {
     throw new SandboxError('url is not implemented on runtime aws.lambda');
   }
 }

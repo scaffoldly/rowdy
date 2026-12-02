@@ -247,14 +247,49 @@ describe('SandboxUrlImpl', () => {
 
   describe('kept as JSON', () => {
     it('is its fields alone, and made again from them', async () => {
-      const sandbox = { url: jest.fn() };
+      const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
       const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl(target(), sandbox)));
 
-      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'url']);
+      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'meta', 'name', 'runtime', 'url']);
       expect(typeof kept.expiresAt).toBe('string');
       const again = new SandboxUrlImpl(kept);
       expect(again.expiresAt).toBeInstanceOf(Date);
       expect((await again.proxy(request())).status).toBe(200);
+    });
+  });
+
+  describe('toJSON', () => {
+    it('is its fields, expiresAt an ISO string, and no name or runtime without a sandbox', () => {
+      const at = new Date(Date.now() + 60_000);
+
+      expect(new SandboxUrlImpl(target(at)).toJSON()).toEqual({
+        url: origin,
+        headers: { 'X-aws-proxy-auth': TOKEN, 'X-aws-proxy-port': '3000' },
+        expiresAt: at.toISOString(),
+      });
+    });
+
+    it('is what JSON.stringify gives', () => {
+      const url = new SandboxUrlImpl(target(), {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn(),
+      });
+
+      expect(JSON.parse(JSON.stringify(url))).toEqual(url.toJSON());
+    });
+  });
+
+  describe('its sandbox, kept by name', () => {
+    it("keeps its sandbox's name and runtime as JSON, never the sandbox, and again once made from JSON", () => {
+      const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
+
+      const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl(target(), sandbox)));
+      const again = JSON.parse(JSON.stringify(new SandboxUrlImpl(kept)));
+
+      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'meta', 'name', 'runtime', 'url']);
+      expect(again).toEqual(kept);
     });
   });
 
@@ -266,7 +301,12 @@ describe('SandboxUrlImpl', () => {
     });
 
     it('renews its headers from its sandbox, for its port, and forwards with them', async () => {
-      const sandbox = { url: jest.fn().mockResolvedValue(renewed()) };
+      const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn().mockResolvedValue(renewed()),
+      };
       const url = new SandboxUrlImpl(target(new Date(0)), sandbox);
 
       const response = await url.proxy(request());
@@ -279,7 +319,12 @@ describe('SandboxUrlImpl', () => {
     });
 
     it('renews once for requests that find it expired at once, and not again while it lasts', async () => {
-      const sandbox = { url: jest.fn().mockResolvedValue(renewed()) };
+      const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn().mockResolvedValue(renewed()),
+      };
       const url = new SandboxUrlImpl(target(new Date(0)), sandbox);
 
       const responses = await Promise.all([url.proxy(request()), url.proxy(request()), url.proxy(request())]);
@@ -292,6 +337,9 @@ describe('SandboxUrlImpl', () => {
 
     it("is 502 when it can't be renewed, saying nothing of why, and tries again on the next request", async () => {
       const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
         url: jest
           .fn()
           .mockRejectedValueOnce(new Error(`denied for ${TOKEN}`))
@@ -309,7 +357,7 @@ describe('SandboxUrlImpl', () => {
     });
 
     it("refuses rowdy's own port before renewing anything", async () => {
-      const sandbox = { url: jest.fn() };
+      const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
       const url = new SandboxUrlImpl({ ...target(new Date(0)), headers: { 'X-aws-proxy-port': '32768' } }, sandbox);
 
       expect((await url.proxy(request())).status).toBe(403);
@@ -394,6 +442,9 @@ describe('SandboxUrlImpl', () => {
 
     it('says it renewed its headers', async () => {
       const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
         url: jest.fn().mockResolvedValue({ ...target(), expiresAt: new Date(Date.now() + 60_000) }),
       };
 
