@@ -55,8 +55,8 @@ describe('aws microvm compute from a prebuilt image', () => {
   afterAll(() => Object.assign(POLL, timing.poll) && Object.assign(TERMINATE_POLL, timing.terminate));
   afterEach(() => jest.restoreAllMocks());
 
-  // The name and hash a prebuilt image of SPEC has, as --build would give them.
-  const prebuilt = async (): Promise<{ name: string; hash: string }> => {
+  // The name, description and tags a prebuilt image of SPEC has, as --build would give them.
+  const prebuilt = async (): Promise<{ name: string; description: string; tags: Record<string, string> }> => {
     const { compute } = setup();
     return lastValueFrom(
       compute['image'].withImage(SPEC.image, SPEC.layersFrom).withMemory(SPEC.memory).prebuilt(false)
@@ -130,13 +130,14 @@ describe('aws microvm compute from a prebuilt image', () => {
       if (!handler) throw new Error(`unexpected ${name}`);
       return handler(command.input);
     };
-    const clients = compute as unknown as Record<'s3' | 'sts' | 'microvms', Client> & {
+    const clients = compute as unknown as Record<'s3' | 'sts' | 'microvms' | 'tagging', Client> & {
       image: Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts' | 'tagging', Client>;
     };
     [
       clients.s3,
       clients.sts,
       clients.microvms,
+      clients.tagging,
       clients.image.iam,
       clients.image.logs,
       clients.image.microvms,
@@ -154,14 +155,26 @@ describe('aws microvm compute from a prebuilt image', () => {
   const input = (sent: Sent[], name: string): Record<string, unknown> => sent.find((s) => s.name === name)!.input;
   const names = (sent: Sent[]): string[] => sent.map(({ name }) => name);
 
-  // Answers for the prebuilt image of SPEC, built.
-  const built = async (tags: Record<string, string> = {}): Promise<Record<string, Handler>> => {
-    const { name, hash } = await prebuilt();
+  // Answers for the prebuilt image of SPEC, found by its tags, with `versions` built: by default, version 1 of SPEC.
+  const built = async (
+    versions?: { imageVersion: string; state: string; description: string }[]
+  ): Promise<Record<string, Handler>> => {
+    const { name, description } = await prebuilt();
+    const imageArn = `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:${name}`;
     return {
-      GetMicrovmImageCommand: ({ imageIdentifier }) =>
-        `${imageIdentifier}`.endsWith(`:${name}`)
-          ? { state: 'CREATED', latestActiveImageVersion: '1', tags: { spec: hash, ...tags } }
-          : Promise.reject(missing('ResourceNotFoundException')),
+      // By its tags, the prebuilt image; by ARN, an image a sandbox built for itself, tagged as one.
+      GetResourcesCommand: ({ TagFilters, ResourceARNList }) => ({
+        ResourceTagMappingList: TagFilters
+          ? [{ ResourceARN: imageArn }]
+          : ((ResourceARNList as string[] | undefined) ?? []).map((ResourceARN) => ({
+              ResourceARN,
+              Tags: [{ Key: 'run.rowdy.aws', Value: 'microvm' }],
+            })),
+      }),
+      ListMicrovmImageVersionsCommand: ({ imageIdentifier }) => ({
+        items:
+          imageIdentifier === imageArn ? (versions ?? [{ imageVersion: '1', state: 'SUCCESSFUL', description }]) : [],
+      }),
     };
   };
 
@@ -243,13 +256,42 @@ describe('aws microvm compute from a prebuilt image', () => {
       });
     });
 
-    it('builds its own image when the prebuilt one was built from another spec', async () => {
-      const { name } = await prebuilt();
+    it('looks among the images of its repository, architecture, memory and capabilities', async () => {
+      const { tags } = await prebuilt();
+      const { compute, sent } = setup(await built());
+
+      await compute.create(SPEC, new AbortController().signal);
+
+      expect(input(sent, 'GetResourcesCommand')).toEqual({
+        TagFilters: [
+          'registry',
+          'namespace',
+          'name',
+          'architecture',
+          'minimumMemoryInMiB',
+          'additionalOsCapabilities',
+        ].map((Key) => ({ Key, Values: [tags[Key]] })),
+      });
+    });
+
+    it('runs the version built from its spec, not the newest', async () => {
+      const { description } = await prebuilt();
+      const { compute, sent } = setup(
+        await built([
+          { imageVersion: '3', state: 'SUCCESSFUL', description: 'sha256:other spec:other' },
+          { imageVersion: '2', state: 'FAILED', description },
+          { imageVersion: '1', state: 'SUCCESSFUL', description },
+        ])
+      );
+
+      await compute.create(SPEC, new AbortController().signal);
+
+      expect(input(sent, 'RunMicrovmCommand')).toMatchObject({ imageVersion: '1' });
+    });
+
+    it('builds its own image when no version of the prebuilt one was built from its spec', async () => {
       const { compute, sent } = setup({
-        GetMicrovmImageCommand: ({ imageIdentifier }) =>
-          `${imageIdentifier}`.endsWith(`:${name}`)
-            ? { state: 'CREATED', latestActiveImageVersion: '1', tags: { spec: 'another' } }
-            : Promise.reject(missing('ResourceNotFoundException')),
+        ...(await built([{ imageVersion: '1', state: 'SUCCESSFUL', description: 'sha256:other spec:other' }])),
         HeadObjectCommand: () => Promise.reject(missing('NotFound')),
         UpdateAssumeRolePolicyCommand: () => ({}),
         GetRoleCommand: () => ({ Role: { Arn: `arn:aws:iam::${ACCOUNT}:role/box` } }),

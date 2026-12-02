@@ -13,6 +13,7 @@ import {
   CreateMicrovmImageCommand,
   CreateMicrovmImageCommandInput,
   DeleteMicrovmImageCommand,
+  DeleteMicrovmImageVersionCommand,
   GetMicrovmImageCommand,
   GetMicrovmImageCommandOutput,
   GetMicrovmImageVersionCommand,
@@ -20,6 +21,8 @@ import {
   ManagedMicrovmImageVersion,
   ListManagedMicrovmImagesCommand,
   ListManagedMicrovmImageVersionsCommand,
+  paginateListMicrovmImageVersions,
+  paginateListMicrovms,
   UpdateMicrovmImageCommand,
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
@@ -35,6 +38,7 @@ import {
   combineLatest,
   concat,
   concatMap,
+  defaultIfEmpty,
   defer,
   EMPTY,
   filter,
@@ -42,6 +46,7 @@ import {
   forkJoin,
   from,
   fromEvent,
+  ignoreElements,
   iif,
   map,
   merge,
@@ -56,6 +61,7 @@ import {
   tap,
   throwError,
   throwIfEmpty,
+  toArray,
   timer,
 } from 'rxjs';
 import { ROWDY_LAYERS } from '../../api/internal/layers';
@@ -88,6 +94,63 @@ export const MEMORY_TAG = 'run.rowdy.memory';
 
 /** How often a build is polled, in milliseconds. */
 export const POLL = { delay: 5000 };
+
+/** How many of a prebuilt image's versions a rebuild keeps: AWS takes 50 an image, and deletes none. */
+export const KEEP = { versions: 10 };
+
+/** An image name's most characters, as rowdy keeps them. */
+const NAME_MAX = 64;
+
+/**
+ * A prebuilt image's name and its version's description. The name is the same across its rebuilds:
+ * `<name>-<arch>-<memory>-<capabilities>`, lowercase letters, digits and `-`. `name` is the first part when anything of
+ * it is left, else the repository's last part and its tag, a tag rowdy made up (`untagged-…`) left out, else `image`.
+ * A name past NAME_MAX is a RangeError, never cut. The description is what a version is built from,
+ * `sha256:<digest> spec:<hash>`, which a lookup finds it by.
+ */
+export const prebuiltName = ({
+  name,
+  repository,
+  tag,
+  platform,
+  memory,
+  capabilities,
+  digest,
+  hash,
+}: {
+  name?: string;
+  repository: string;
+  tag?: string;
+  platform: 'linux/amd64' | 'linux/arm64';
+  memory: number;
+  capabilities: 'privileged' | 'standard';
+  /** The platform image's digest, its hex alone. */
+  digest: string;
+  /** The build-spec hash. */
+  hash: string;
+}): { name: string; description: string } => {
+  const suffix = `-${platform.split('/')[1]}-${memory}-${capabilities}`;
+  const [first] = [
+    name,
+    [repository.split('/').pop(), tag === undefined || tag.startsWith('untagged-') ? undefined : tag]
+      .filter(Boolean)
+      .join('-'),
+    'image',
+  ]
+    .map((part) =>
+      (part ?? '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+/, '')
+        .replace(/-+$/, '')
+    )
+    .filter(Boolean);
+  const named = `${first}${suffix}`;
+  if (named.length > NAME_MAX) {
+    throw new RangeError(`A prebuilt image's name is at most ${NAME_MAX} characters, not ${named.length}: ${named}`);
+  }
+  return { name: named, description: `sha256:${digest} spec:${hash}` };
+};
 
 const gone = (error: unknown): Observable<never> => (isNotFound(error) ? EMPTY : throwError(() => error));
 
@@ -133,6 +196,8 @@ export type Prebuilt = {
   name: string;
   spec: PrebuildSpec;
   hash: string;
+  /** What its version's description says it was built from: a lookup finds the version by it. */
+  description: string;
   tags: Record<string, string>;
   pulled: TPulledImage;
   dockerfile: string;
@@ -164,6 +229,7 @@ export class MicrovmImage extends AwsResource {
   private Wait = new BehaviorSubject<boolean>(true);
   private Platform = new BehaviorSubject<NonNullable<PullImageOptions['platform']>>('linux/amd64');
   private Prebuild = new BehaviorSubject<boolean>(false);
+  private PrebuildName = new BehaviorSubject<string | undefined>(undefined);
   private BuiltFrom = new BehaviorSubject<string | undefined>(undefined);
 
   // Resource Properties
@@ -277,11 +343,13 @@ export class MicrovmImage extends AwsResource {
   }
 
   /**
-   * Builds the image for no sandbox, named for what it's built from: the first 40 hex of the platform image's digest
-   * and the first 23 of the build-spec hash. Tagged with every field of its `PrebuildSpec`, and none of a sandbox's.
+   * Builds the image for no sandbox, named `<name>-<arch>-<memory>-privileged`: `name`, or its repository's last part
+   * and its tag. A rebuild is a new version of the same image, its description saying the platform digest and
+   * build-spec hash it was built from. Tagged with every field of its `PrebuildSpec`, and none of a sandbox's.
    */
-  withPrebuild(): this {
+  withPrebuild(name?: string): this {
     this.Prebuild.next(true);
+    this.PrebuildName.next(name);
     return this;
   }
 
@@ -441,7 +509,9 @@ export class MicrovmImage extends AwsResource {
         this.BaseImageArn,
         this.BaseImageVersion,
         this.RoleArn,
-        Prebuild ? this.Spec.pipe(map(({ tags }) => tags)) : of(undefined),
+        Prebuild
+          ? this.Spec.pipe(map((prebuilt): Prebuilt | undefined => prebuilt))
+          : of<Prebuilt | undefined>(undefined),
       ]).pipe(
         take(1),
         switchMap(
@@ -453,8 +523,9 @@ export class MicrovmImage extends AwsResource {
               buildRoleArn,
               ...request,
               codeArtifact: { uri: `s3://${Bucket}/${Key}` },
+              description: prebuilt?.description,
               // A prebuilt image is no one's sandbox: none of a sandbox's tags, so nothing lists or deletes it as one.
-              tags: prebuilt ?? {
+              tags: prebuilt?.tags ?? {
                 'run.rowdy': 'aws',
                 [COMPUTE_TAG]: 'microvm',
                 [TIMEOUT_TAG]: `${this.Timeout.getValue() / 1000}`,
@@ -648,12 +719,22 @@ export class MicrovmImage extends AwsResource {
           tags.from = base.name;
           if (base.digest) tags['from.sha256'] = base.digest.replace(/^sha256:/, '');
         }
-        const name = `${spec.sha256.slice(0, 40)}-${hash.slice(0, 23)}`;
+        // The same across rebuilds of it: what changes is its version, which its description says.
+        const { name, description } = prebuiltName({
+          name: this.PrebuildName.getValue(),
+          repository: Source.name,
+          tag: Source.tag,
+          platform: Platform,
+          memory: spec.minimumMemoryInMiB,
+          capabilities: 'privileged',
+          digest: spec.sha256,
+          hash,
+        });
         this.log.info(
           `${this.Image.getValue()} is ${spec.registry}/${spec.namespace}/${spec.name}@sha256:${spec.sha256} for ${spec.platform}`
         );
         Layers.forEach(({ from, digest }) => this.log.info(`Layer ${from}@${digest}`));
-        return { name, spec, hash, tags, pulled, dockerfile: Dockerfile, baseImageArn, baseImageVersion };
+        return { name, spec, hash, description, tags, pulled, dockerfile: Dockerfile, baseImageArn, baseImageVersion };
       })
     );
   }
@@ -749,11 +830,26 @@ export class MicrovmImage extends AwsResource {
             catchError((error) => (isNotFound(error) ? of(undefined) : throwError(() => error)))
           ),
       head: from(this.s3.send(new HeadObjectCommand({ Bucket, Key }))).pipe(catchError(() => of(undefined))),
+      // A prebuilt image's version built from this very spec, which its description says.
+      matched: spec.description
+        ? from(paginateListMicrovmImageVersions({ client: this.microvms }, { imageIdentifier })).pipe(
+            concatMap(({ items = [] }) => items),
+            first(({ description, state }) => description === spec.description && state === 'SUCCESSFUL', undefined),
+            map((version) => version?.imageVersion),
+            catchError((error) => (isNotFound(error) ? of(undefined) : throwError(() => error)))
+          )
+        : of(undefined),
     }).pipe(
-      switchMap(({ image, head }) => {
+      switchMap(({ image, head, matched }) => {
+        if (matched) {
+          this.log.debug('Sandbox Image Reused', { version: matched });
+          this.Built.next(false);
+          return of(matched);
+        }
         if (!wait && image?.state?.endsWith('ING')) return of(image.latestActiveImageVersion ?? '');
         const built = image?.state === 'CREATED' || image?.state === 'UPDATED';
-        if (built && head?.ETag === etag && image.latestActiveImageVersion) {
+        // A prebuilt image is reused only by its description: the same Dockerfile can be a different spec.
+        if (!spec.description && built && head?.ETag === etag && image.latestActiveImageVersion) {
           this.log.debug('Sandbox Image Reused', { version: image.latestActiveImageVersion });
           this.Built.next(false);
           return of(image.latestActiveImageVersion);
@@ -792,6 +888,56 @@ export class MicrovmImage extends AwsResource {
           ),
           switchMap(({ imageVersion }) =>
             wait ? this.version(imageIdentifier, spec.name!, imageVersion!) : of(imageVersion!)
+          ),
+          // A prebuilt image keeps its newest KEEP.versions; one a live VM runs is kept until a later rebuild, and a
+          // prune that fails leaves the build built.
+          switchMap((imageVersion) =>
+            !spec.description
+              ? of(imageVersion)
+              : forkJoin({
+                  versions: from(paginateListMicrovmImageVersions({ client: this.microvms }, { imageIdentifier })).pipe(
+                    concatMap(({ items = [] }) => items),
+                    toArray()
+                  ),
+                  running: from(paginateListMicrovms({ client: this.microvms }, { imageIdentifier })).pipe(
+                    concatMap(({ items = [] }) => items),
+                    filter(({ state }) => !!state && state !== 'TERMINATING' && state !== 'TERMINATED'),
+                    map((vm) => vm.imageVersion),
+                    toArray()
+                  ),
+                }).pipe(
+                  switchMap(({ versions, running }) =>
+                    from(
+                      versions
+                        .filter(({ state }) => state !== 'DELETING' && state !== 'DELETED')
+                        .sort((a, b) => Number(b.imageVersion) - Number(a.imageVersion))
+                        .slice(KEEP.versions)
+                    ).pipe(
+                      concatMap((version) =>
+                        running.includes(version.imageVersion)
+                          ? of(version).pipe(
+                              tap(({ imageVersion: kept }) => this.log.warn('Image Version In Use', { version: kept })),
+                              ignoreElements()
+                            )
+                          : defer(() =>
+                              this.microvms.send(
+                                new DeleteMicrovmImageVersionCommand({
+                                  imageIdentifier,
+                                  imageVersion: version.imageVersion,
+                                })
+                              )
+                            )
+                      )
+                    )
+                  ),
+                  catchError((error) => {
+                    this.log.warn('Image Versions Not Pruned', { error: `${error?.message ?? error}` });
+                    return EMPTY;
+                  }),
+                  ignoreElements(),
+                  defaultIfEmpty(undefined),
+                  map(() => imageVersion)
+                )
           ),
           tap(() => this.Built.next(true))
         );

@@ -1,5 +1,4 @@
-import { createHash } from 'crypto';
-import { strFromU8, unzipSync, zipSync } from 'fflate';
+import { strFromU8, unzipSync } from 'fflate';
 import { lastValueFrom, map, of } from 'rxjs';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import { MicrovmImage, POLL } from '../../../src/aws/microvm/index';
@@ -80,6 +79,9 @@ describe('aws microvm prebuild', () => {
       GetMicrovmImageCommand: () => Promise.reject(missing('ResourceNotFoundException')),
       CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
       GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL' }),
+      ListMicrovmImageVersionsCommand: () => ({ items: [] }),
+      ListMicrovmsCommand: () => ({ items: [] }),
+      DeleteMicrovmImageVersionCommand: () => ({}),
     };
     const send: Client['send'] = async (command) => {
       const { name } = command.constructor;
@@ -88,8 +90,10 @@ describe('aws microvm prebuild', () => {
       if (!handler) throw new Error(`unexpected ${name}`);
       return handler(command.input);
     };
-    const clients = image as unknown as Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts', Client>;
-    [clients.iam, clients.logs, clients.microvms, clients.s3, clients.sts].forEach((client) => (client.send = send));
+    const clients = image as unknown as Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts' | 'tagging', Client>;
+    [clients.iam, clients.logs, clients.microvms, clients.s3, clients.sts, clients.tagging].forEach(
+      (client) => (client.send = send)
+    );
     jest.spyOn(image['s3'].config, 'region').mockResolvedValue('us-east-1');
     jest.spyOn(environment.images, 'pullImage').mockReturnValue(of(pulled));
     return { image, sent, environment };
@@ -104,17 +108,44 @@ describe('aws microvm prebuild', () => {
     return image;
   };
 
-  it('is named for its platform digest and its build-spec hash', async () => {
+  it("is named for its repository and tag, architecture, memory and capabilities, its version for what it's built from", async () => {
     const { image, sent } = setup();
 
     await build(image);
 
-    const { name } = input(sent, 'CreateMicrovmImageCommand') as { name: string };
-    expect(name).toMatch(/^0d5255be560e2d2ddcfbfda88549e9e815ef29e7-[0-9a-f]{23}$/);
-    expect(name).toHaveLength(64);
-    expect(name.split('-')[1]).toBe(tags(sent).spec!.slice(0, 23));
+    const { name, description } = input(sent, 'CreateMicrovmImageCommand') as { name: string; description: string };
+    expect(name).toBe('ubuntu-latest-amd64-512-privileged');
+    expect(description).toBe(`sha256:${tags(sent).sha256} spec:${tags(sent).spec}`);
     expect(image.State.ImageArn).toBe(`arn:aws:lambda:us-east-1:123456789012:microvm-image:${name}`);
     expect(input(sent, 'CreateLogGroupCommand')).toEqual({ logGroupName: `/aws/lambda-microvms/${name}` });
+  });
+
+  it('is named for the name it was given', async () => {
+    const { image, sent } = setup();
+    image.withPrebuild('sandbox-fedora');
+
+    await build(image);
+
+    expect(input(sent, 'CreateMicrovmImageCommand').name).toBe('sandbox-fedora-amd64-512-privileged');
+  });
+
+  it('adds a version to the image of its name when rebuilt from another spec', async () => {
+    const { image, sent } = setup({
+      GetMicrovmImageCommand: () => ({ state: 'CREATED', latestActiveImageVersion: '1.0' }),
+      ListMicrovmImageVersionsCommand: () => ({
+        items: [{ imageVersion: '1.0', state: 'SUCCESSFUL', description: 'sha256:old spec:old' }],
+      }),
+      UpdateMicrovmImageCommand: () => ({ imageVersion: '2.0' }),
+    });
+
+    await build(image);
+
+    expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    expect(input(sent, 'UpdateMicrovmImageCommand')).toMatchObject({
+      imageIdentifier: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:ubuntu-latest-amd64-512-privileged',
+      description: expect.stringMatching(/^sha256:[0-9a-f]{64} spec:[0-9a-f]{64}$/),
+    });
+    expect(image.State.Built).toBe(true);
   });
 
   it('copies its image for the platform, with rowdy first', async () => {
@@ -294,26 +325,32 @@ describe('aws microvm prebuild', () => {
 
     await Promise.all([build(first.image), build(moved.image)]);
 
-    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').name;
-    expect(named(moved.sent)).toBe(named(first.sent));
+    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand');
+    expect(named(moved.sent).name).toBe(named(first.sent).name);
+    expect(named(moved.sent).description).toBe(named(first.sent).description);
     expect(tags(moved.sent)).toMatchObject({ rowdy: '9.9.9', 'layer.1': `${TUNNELD.from}@sha256:${'e'.repeat(64)}` });
   });
 
-  it('names it the same by any tag, or by its digest alone, and tags only a tag that was asked for', async () => {
+  it('builds the same version by any tag, or by its digest alone, names it by the tag, and tags only a tag that was asked for', async () => {
     const latest = setup();
     const pinned = setup({}, { ...PULLED, Source: { ...PULLED.Source!, tag: 'untagged-0d5255be' } });
     const other = setup({}, { ...PULLED, Source: { ...PULLED.Source!, tag: 'noble' } });
 
     await Promise.all([build(latest.image), build(pinned.image), build(other.image)]);
 
-    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').name;
-    expect(named(pinned.sent)).toBe(named(latest.sent));
-    expect(named(other.sent)).toBe(named(latest.sent));
+    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand');
+    expect(named(pinned.sent).description).toBe(named(latest.sent).description);
+    expect(named(other.sent).description).toBe(named(latest.sent).description);
+    expect([named(latest.sent).name, named(pinned.sent).name, named(other.sent).name]).toEqual([
+      'ubuntu-latest-amd64-512-privileged',
+      'ubuntu-amd64-512-privileged',
+      'ubuntu-noble-amd64-512-privileged',
+    ]);
     expect(tags(latest.sent).tag).toBe('latest');
     expect(tags(pinned.sent)).not.toHaveProperty('tag');
   });
 
-  it('names an image of other layers anew', async () => {
+  it('describes an image of other layers anew, under the same name', async () => {
     const first = setup();
     const other = setup(
       {},
@@ -322,8 +359,9 @@ describe('aws microvm prebuild', () => {
 
     await Promise.all([build(first.image), build(other.image)]);
 
-    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').name;
-    expect(named(other.sent)).not.toBe(named(first.sent));
+    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand');
+    expect(named(other.sent).name).toBe(named(first.sent).name);
+    expect(named(other.sent).description).not.toBe(named(first.sent).description);
   });
 
   it('keeps its whole spec beside its zip', async () => {
@@ -351,17 +389,18 @@ describe('aws microvm prebuild', () => {
     expect(image.State.Built).toBe(true);
   });
 
-  it('reuses one built already, building nothing', async () => {
+  it('reuses the version built from its spec already, building nothing', async () => {
     const probe = setup();
     await build(probe.image);
-    const zip = probe.sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input;
-    const Dockerfile = strFromU8(unzipSync(zip.Body as Uint8Array).Dockerfile!);
-    const ETag = `"${createHash('md5')
-      .update(zipSync({ Dockerfile: [Buffer.from(Dockerfile), { mtime: new Date(2000, 0) }] }))
-      .digest('hex')}"`;
+    const { description } = input(probe.sent, 'CreateMicrovmImageCommand') as { description: string };
     const { image, sent } = setup({
-      GetMicrovmImageCommand: () => ({ state: 'CREATED', latestActiveImageVersion: '1.0' }),
-      HeadObjectCommand: () => ({ ETag }),
+      GetMicrovmImageCommand: () => ({ state: 'CREATED', latestActiveImageVersion: '3.0' }),
+      ListMicrovmImageVersionsCommand: () => ({
+        items: [
+          { imageVersion: '3.0', state: 'SUCCESSFUL', description: 'sha256:other spec:other' },
+          { imageVersion: '2.0', state: 'SUCCESSFUL', description },
+        ],
+      }),
     });
 
     await build(image);
@@ -369,6 +408,107 @@ describe('aws microvm prebuild', () => {
     expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
     expect(names(sent)).not.toContain('UpdateMicrovmImageCommand');
     expect(image.State.Built).toBe(false);
+  });
+
+  it("rebuilds when its spec's version failed, rather than reusing it", async () => {
+    const probe = setup();
+    await build(probe.image);
+    const { description } = input(probe.sent, 'CreateMicrovmImageCommand') as { description: string };
+    const { image, sent } = setup({
+      GetMicrovmImageCommand: () => ({ state: 'UPDATE_FAILED', latestActiveImageVersion: '1.0' }),
+      ListMicrovmImageVersionsCommand: () => ({ items: [{ imageVersion: '2.0', state: 'FAILED', description }] }),
+      UpdateMicrovmImageCommand: () => ({ imageVersion: '3.0' }),
+    });
+
+    await build(image);
+
+    expect(names(sent)).toContain('UpdateMicrovmImageCommand');
+  });
+
+  describe('its old versions', () => {
+    const versions = (count: number): object[] =>
+      Array.from({ length: count }, (_, i) => ({
+        imageVersion: `${i + 1}.0`,
+        state: 'SUCCESSFUL',
+        description: `sha256:old${i} spec:old${i}`,
+      }));
+    const deleted = (sent: Sent[]): unknown[] =>
+      sent.filter((s) => s.name === 'DeleteMicrovmImageVersionCommand').map((s) => s.input.imageVersion);
+
+    it('keeps the newest 10 once a version is built, deleting the rest', async () => {
+      const { image, sent } = setup({
+        GetMicrovmImageCommand: () => ({ state: 'UPDATED', latestActiveImageVersion: '12.0' }),
+        ListMicrovmImageVersionsCommand: () => ({ items: versions(13) }),
+        UpdateMicrovmImageCommand: () => ({ imageVersion: '13.0' }),
+      });
+
+      await build(image);
+
+      expect(deleted(sent).sort()).toEqual(['1.0', '2.0', '3.0']);
+      expect(input(sent, 'DeleteMicrovmImageVersionCommand')).toMatchObject({
+        imageIdentifier: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:ubuntu-latest-amd64-512-privileged',
+      });
+    });
+
+    it('orders versions as numbers, not text', async () => {
+      const { image, sent } = setup({
+        GetMicrovmImageCommand: () => ({ state: 'UPDATED', latestActiveImageVersion: '10.0' }),
+        ListMicrovmImageVersionsCommand: () => ({ items: versions(11) }),
+        UpdateMicrovmImageCommand: () => ({ imageVersion: '11.0' }),
+      });
+
+      await build(image);
+
+      expect(deleted(sent)).toEqual(['1.0']);
+    });
+
+    it('keeps one a live VM runs, and says so, for a later build to delete', async () => {
+      const warned = jest.fn();
+      const { image, sent } = setup({
+        GetMicrovmImageCommand: () => ({ state: 'UPDATED', latestActiveImageVersion: '11.0' }),
+        ListMicrovmImageVersionsCommand: () => ({ items: versions(12) }),
+        ListMicrovmsCommand: () => ({
+          items: [
+            { microvmId: 'up', imageVersion: '1.0', state: 'SUSPENDED' },
+            { microvmId: 'gone', imageVersion: '2.0', state: 'TERMINATED' },
+          ],
+        }),
+        UpdateMicrovmImageCommand: () => ({ imageVersion: '12.0' }),
+      });
+      jest.spyOn(image['log'], 'warn').mockImplementation(warned);
+
+      await build(image);
+
+      expect(deleted(sent)).toEqual(['2.0']);
+      expect(warned).toHaveBeenCalledWith('Image Version In Use', { version: '1.0' });
+    });
+
+    it('leaves a build built when deleting fails', async () => {
+      const { image, sent } = setup({
+        GetMicrovmImageCommand: () => ({ state: 'UPDATED', latestActiveImageVersion: '11.0' }),
+        ListMicrovmImageVersionsCommand: () => ({ items: versions(12) }),
+        UpdateMicrovmImageCommand: () => ({ imageVersion: '12.0' }),
+        DeleteMicrovmImageVersionCommand: () =>
+          Promise.reject(Object.assign(new Error('nope'), { name: 'AccessDeniedException' })),
+      });
+
+      await expect(build(image)).resolves.toBe(image);
+
+      expect(names(sent)).toContain('DeleteMicrovmImageVersionCommand');
+      expect(image.State.Built).toBe(true);
+    });
+
+    it('deletes nothing with 10 or fewer', async () => {
+      const { image, sent } = setup({
+        GetMicrovmImageCommand: () => ({ state: 'UPDATED', latestActiveImageVersion: '9.0' }),
+        ListMicrovmImageVersionsCommand: () => ({ items: versions(10) }),
+        UpdateMicrovmImageCommand: () => ({ imageVersion: '10.0' }),
+      });
+
+      await build(image);
+
+      expect(deleted(sent)).toEqual([]);
+    });
   });
 
   it('refuses an image with no platform digest to name it by', async () => {
