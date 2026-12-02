@@ -11,3 +11,5 @@ export { HOOKS_PORT } from '../aws/microvm/hooks';
 export { describeError, humanize, OUT_OF_REQUESTS, type ErrorDescription } from '../aws/errors';
 /** What a frame's `stream` says: a runtime's `exec` builds its frames with these. */
 export { EXEC_STREAM } from '../proxy/frames';
+/** A sandbox URL's requests, forwarded with its headers, for a client that can't set them: in a Worker or in Node. */
+export { proxy, type StoredSandboxUrl } from './proxy';
