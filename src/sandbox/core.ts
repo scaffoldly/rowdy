@@ -77,9 +77,15 @@ export const SandboxUrl = {
     // Without when it was made, at its end.
     const issued = new Date(issuedAt ?? expiresAt).getTime();
     const renewAt = issued + (new Date(expiresAt).getTime() - issued) / 2;
+    // One it can't renew now is as kept, with what it renews through: its proxy tries again, and forwards with its
+    // headers while they last.
+    const renewed =
+      sandbox && !(Date.now() < renewAt) && port > 0 && port !== HOOKS_PORT
+        ? await sandbox.url(port).catch(() => undefined)
+        : undefined;
     // What it renews to renews through the same, and is kept as the same sandbox's.
-    return sandbox && !(Date.now() < renewAt) && port > 0 && port !== HOOKS_PORT
-      ? new SandboxUrlImpl({ name, runtime, meta, ...(await sandbox.url(port)) }, sandbox)
+    return renewed
+      ? new SandboxUrlImpl({ name, runtime, meta, ...renewed }, sandbox)
       : new SandboxUrlImpl(json, sandbox);
   },
 };
