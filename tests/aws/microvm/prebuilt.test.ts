@@ -116,6 +116,12 @@ describe('aws microvm compute from a prebuilt image', () => {
       DeleteRoleCommand: () => ({}),
       DeleteLogGroupCommand: () => ({}),
       DeleteObjectCommand: () => ({}),
+      GetResourcesCommand: ({ ResourceARNList }) => ({
+        ResourceTagMappingList: ((ResourceARNList as string[] | undefined) ?? []).map((ResourceARN) => ({
+          ResourceARN,
+          Tags: [{ Key: 'run.rowdy.aws', Value: 'microvm' }],
+        })),
+      }),
     };
     const send: Client['send'] = async (command) => {
       const { name } = command.constructor;
@@ -125,7 +131,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       return handler(command.input);
     };
     const clients = compute as unknown as Record<'s3' | 'sts' | 'microvms', Client> & {
-      image: Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts', Client>;
+      image: Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts' | 'tagging', Client>;
     };
     [
       clients.s3,
@@ -136,6 +142,7 @@ describe('aws microvm compute from a prebuilt image', () => {
       clients.image.microvms,
       clients.image.s3,
       clients.image.sts,
+      clients.image.tagging,
     ].forEach((client) => (client.send = send));
     jest.spyOn(compute['microvms'].config, 'region').mockResolvedValue('us-east-1');
     jest.spyOn(compute['s3'].config, 'region').mockResolvedValue('us-east-1');

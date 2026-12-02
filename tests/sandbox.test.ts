@@ -31,6 +31,7 @@ import { LambdaImageService } from '../src/aws/lambda/image';
 import { SandboxEnvironment } from '../src/sandbox/internal/environment';
 import { Credentials } from '../src/aws/credentials';
 import { LambdaMicrovmsClient } from '@aws-sdk/client-lambda-microvms';
+import { ResourceGroupsTaggingAPIClient } from '@aws-sdk/client-resource-groups-tagging-api';
 import { ExecFinished, ExecFrame } from '../src/api/types';
 import { CmdId, execOf, toAsyncIterable } from '../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
@@ -996,17 +997,28 @@ describe('sandbox', () => {
                 { imageArn: DELETED, name: 'box-deleted', state: 'DELETING' },
               ],
             });
-          case 'ListTagsCommand':
-            return Promise.resolve({
-              Tags:
-                command.input.Resource === IMAGE
-                  ? { 'run.rowdy.aws': 'microvm', 'run.rowdy.timeout': '600', 'run.rowdy.meta.sub': 'github:1' }
-                  : {},
-            });
           default:
             return Promise.reject(new Error(`unexpected ${command.constructor.name}`));
         }
       }) as never);
+
+    // Tag search, with the sandbox images it has: the deleting one's tags linger in it.
+    const tagged = (): jest.SpyInstance =>
+      jest.spyOn(ResourceGroupsTaggingAPIClient.prototype, 'send').mockImplementation(((command: {
+        constructor: { name: string };
+      }) =>
+        command.constructor.name === 'GetResourcesCommand'
+          ? Promise.resolve({
+              ResourceTagMappingList: [IMAGE, DELETED].map((ResourceARN) => ({
+                ResourceARN,
+                Tags: [
+                  { Key: 'run.rowdy.aws', Value: 'microvm' },
+                  { Key: 'run.rowdy.timeout', Value: '600' },
+                  { Key: 'run.rowdy.meta.sub', Value: 'github:1' },
+                ],
+              })),
+            })
+          : Promise.reject(new Error(`unexpected ${command.constructor.name}`))) as never);
 
     const RECORD = {
       microvmId: 'microvm-11111111-2222-3333-4444-555555555555',
@@ -1054,6 +1066,7 @@ describe('sandbox', () => {
     beforeEach(() => {
       process.env.AWS_REGION = 'us-east-1';
       buckets();
+      tagged();
     });
     afterEach(() => {
       if (region === undefined) delete process.env.AWS_REGION;
@@ -1117,15 +1130,24 @@ describe('sandbox', () => {
       );
     });
 
-    it("skips an image that's being deleted, without asking for its tags", async () => {
-      functions();
+    it("skips an image that's being deleted, though tag search still has it", async () => {
+      microvms();
+
+      const found = await (await Sandbox.list({ runtime: 'aws.microvm' })).toArray();
+
+      expect(found.map(({ name }) => name)).toEqual(['box-bcdf2']);
+    });
+
+    it("finds sandbox images by one tag search, never one image's tags at a time", async () => {
       const send = microvms();
+      const search = tagged();
 
       await Sandbox.list({ runtime: 'aws.microvm' });
 
-      const tagged = send.mock.calls.map(([command]) => (command as { input: { Resource?: string } }).input.Resource);
-      expect(tagged).not.toContain(DELETED);
-      expect(tagged).toContain(IMAGE);
+      expect(send.mock.calls.map(([command]) => (command as object).constructor.name)).not.toContain('ListTagsCommand');
+      expect(search.mock.calls.map(([command]) => (command as { input: object }).input)).toEqual([
+        { TagFilters: [{ Key: 'run.rowdy.aws', Values: ['microvm'] }] },
+      ]);
     });
 
     it('finds sandboxes on every runtime, and only sandboxes', async () => {

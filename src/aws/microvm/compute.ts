@@ -15,6 +15,7 @@ import {
   TerminateMicrovmCommand,
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
+import { paginateGetResources, ResourceGroupsTaggingAPIClient } from '@aws-sdk/client-resource-groups-tagging-api';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -146,8 +147,8 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.microvm' }) })
   async list(environment: SandboxEnvironment): Promise<MicrovmCompute[]> {
     const { credentials, log, signal } = environment;
-    // One ListTags per image, so a busy host is throttled: adaptive retries slow down until AWS lets them through.
-    const microvms = new LambdaMicrovmsClient({ credentials, retryMode: 'adaptive', maxAttempts: 8 });
+    const microvms = new LambdaMicrovmsClient({ credentials });
+    const tagging = new ResourceGroupsTaggingAPIClient({ credentials });
     const s3 = new S3Client({ credentials });
     const listed$ = forkJoin([
       from(paginateListMicrovms({ client: microvms }, {})).pipe(
@@ -157,6 +158,16 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
       from(paginateListMicrovmImages({ client: microvms }, {})).pipe(
         concatMap(({ items = [] }) => items),
         toArray()
+      ),
+      // Every sandbox image's tags, in pages: ListTags is one image a call, and the account throttles it, as a 400.
+      from(paginateGetResources({ client: tagging }, { TagFilters: [{ Key: COMPUTE_TAG, Values: ['microvm'] }] })).pipe(
+        concatMap(({ ResourceTagMappingList = [] }) => ResourceTagMappingList),
+        map(({ ResourceARN, Tags = [] }): [string, Record<string, string>] => [
+          ResourceARN!,
+          Object.fromEntries(Tags.map(({ Key, Value }) => [Key!, Value ?? ''])),
+        ]),
+        toArray(),
+        map((tagged) => new Map(tagged))
       ),
       // Without a sandbox bucket, there are no sandboxes started from a prebuilt image.
       ownedBucket(s3, log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
@@ -176,7 +187,7 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
         toArray()
       ),
     ]).pipe(
-      switchMap(([vms, images, records]) =>
+      switchMap(([vms, images, tagged, records]) =>
         merge(
           from(records).pipe(
             map((record) => {
@@ -203,55 +214,50 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
             })
           ),
           from(images).pipe(
-            // A deleted sandbox's image lingers for a while.
-            filter(({ state }) => state !== 'DELETING' && state !== 'DELETED'),
-            mergeMap(
-              ({ imageArn, name, state, latestActiveImageVersion }) =>
-                from(microvms.send(new ListTagsCommand({ Resource: imageArn }))).pipe(
-                  // An image of the account's own, not a sandbox, has no compute tag.
-                  filter(({ Tags }) => Tags?.[COMPUTE_TAG] === 'microvm'),
-                  map(({ Tags }) => {
-                    const [live] = vms.filter(
-                      ({ imageArn: arn, state }) => arn === imageArn && state && !DEAD.includes(state)
-                    );
-                    // As listed: its image, by its ARN.
-                    return new MicrovmCompute(
-                      this,
-                      environment,
-                      { imageArn: imageArn! },
-                      {
-                        name: name!,
-                        runtime: 'aws.microvm',
-                        meta: Object.fromEntries(
-                          Object.entries(Tags ?? {})
-                            .filter(([key]) => key.startsWith(META_TAG))
-                            .map(([key, value]) => [key.slice(META_TAG.length), value])
-                        ),
-                        memory: Tags?.[MEMORY_TAG] ? Number(Tags[MEMORY_TAG]) : undefined,
-                        timeout: Tags?.[TIMEOUT_TAG] ? Number(Tags[TIMEOUT_TAG]) * 1000 : undefined,
-                        status: state?.endsWith('FAILED')
-                          ? 'failed'
-                          : !latestActiveImageVersion || state?.endsWith('ING')
-                            ? 'pending'
-                            : !live
-                              ? 'stopped'
-                              : ASLEEP.includes(live.state!)
-                                ? 'suspended'
-                                : 'running',
-                        startedAt: live?.startedAt,
-                        expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
-                      }
-                    );
-                  })
-                ),
-              concurrency()
-            )
+            // A deleted sandbox's image lingers for a while. An image of the account's own, not a sandbox, has no compute
+            // tag, so it isn't tagged.
+            filter(({ state, imageArn }) => state !== 'DELETING' && state !== 'DELETED' && tagged.has(imageArn!)),
+            map(({ imageArn, name, state, latestActiveImageVersion }) => {
+              const Tags = tagged.get(imageArn!)!;
+              const [live] = vms.filter(
+                ({ imageArn: arn, state }) => arn === imageArn && state && !DEAD.includes(state)
+              );
+              // As listed: its image, by its ARN.
+              return new MicrovmCompute(
+                this,
+                environment,
+                { imageArn: imageArn! },
+                {
+                  name: name!,
+                  runtime: 'aws.microvm',
+                  meta: Object.fromEntries(
+                    Object.entries(Tags)
+                      .filter(([key]) => key.startsWith(META_TAG))
+                      .map(([key, value]) => [key.slice(META_TAG.length), value])
+                  ),
+                  memory: Tags[MEMORY_TAG] ? Number(Tags[MEMORY_TAG]) : undefined,
+                  timeout: Tags[TIMEOUT_TAG] ? Number(Tags[TIMEOUT_TAG]) * 1000 : undefined,
+                  status: state?.endsWith('FAILED')
+                    ? 'failed'
+                    : !latestActiveImageVersion || state?.endsWith('ING')
+                      ? 'pending'
+                      : !live
+                        ? 'stopped'
+                        : ASLEEP.includes(live.state!)
+                          ? 'suspended'
+                          : 'running',
+                  startedAt: live?.startedAt,
+                  expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
+                }
+              );
+            })
           )
         )
       ),
       toArray(),
       finalize(() => {
         microvms.destroy();
+        tagging.destroy();
         s3.destroy();
       })
     );
