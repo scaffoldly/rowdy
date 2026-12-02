@@ -37,6 +37,7 @@ import { CmdId, execOf, toAsyncIterable } from '../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import { S3Client } from '@aws-sdk/client-s3';
 import { SandboxError } from '../src/sandbox/internal/compute';
+import { SandboxUrlImpl } from '../src/sandbox/url';
 import { EXEC_STREAM, execFrame } from '../src/proxy/shell';
 import { computeHash, SandboxImpl } from '../src/sandbox/internal/sandbox';
 
@@ -1427,6 +1428,22 @@ describe('sandbox', () => {
       const sandbox = await Sandbox.create({ runtime: 'aws.lambda' });
 
       await expect(sandbox.url(8080)).rejects.toThrow(new SandboxError('url is not implemented on runtime aws.lambda'));
+    });
+
+    it('gives a URL that proxies, renews through this sandbox, and keeps as its fields alone', async () => {
+      microvm();
+      jest.spyOn(MicrovmCompute.prototype, 'url').mockResolvedValue({
+        url: 'https://vm.example',
+        headers: { 'X-aws-proxy-port': '3000' },
+        expiresAt: new Date(0),
+      });
+      const sandbox = await Sandbox.create();
+
+      const url = await sandbox.url(3000);
+
+      expect(url).toBeInstanceOf(SandboxUrlImpl);
+      expect(url['sandbox' as keyof typeof url]).toBe(sandbox);
+      expect(Object.keys(JSON.parse(JSON.stringify(url))).sort()).toEqual(['expiresAt', 'headers', 'url']);
     });
 
     it('asks for a 60 minute token unless told otherwise', async () => {

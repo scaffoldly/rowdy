@@ -244,6 +244,11 @@ export interface SandboxUrl {
   headers: Record<string, string>;
   /** When the token stops working. AWS takes it for about a minute longer, so a clock a little behind is fine. */
   expiresAt: Date;
+  /**
+   * `request` forwarded to `url` with `headers`, for a client that can't set them, like a browser, and the response
+   * streamed back. 410 once expired and 403 for rowdy's own port, without asking; never the headers in a response.
+   */
+  proxy(request: Request, options?: { signal?: AbortSignal }): Promise<Response>;
 }
 
 export type Command = Omit<Exec, 'frames'>;

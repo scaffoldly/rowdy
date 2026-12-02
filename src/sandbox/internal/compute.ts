@@ -61,7 +61,7 @@ export interface ISandboxCompute<R extends string = Runtime> extends Readonly<Sa
    * Resolves with the endpoint for `port`, or the runtime's own, and a token for that port only, which stops working
    * `expiresIn` minutes from now.
    */
-  url(port: number | undefined, expiresIn: number, signal: AbortSignal): Promise<SandboxUrl>;
+  url(port: number | undefined, expiresIn: number, signal: AbortSignal): Promise<Omit<SandboxUrl, 'proxy'>>;
 }
 
 /** One of `M`'s runtimes by name, with what that runtime adds. */
@@ -227,7 +227,7 @@ export abstract class SandboxCompute<
    * resolves with says. Rejects with a `SandboxError` for a port it can't serve, and a runtime that serves no ports
    * always does.
    */
-  abstract url(port: number | undefined, expiresIn: number, signal: AbortSignal): Promise<SandboxUrl>;
+  abstract url(port: number | undefined, expiresIn: number, signal: AbortSignal): Promise<Omit<SandboxUrl, 'proxy'>>;
 }
 
 /** Where sandboxes run, to extend. */

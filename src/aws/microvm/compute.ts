@@ -724,8 +724,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
   }
 
   // A token for the port, the hooks port's runs any command as root.
-  @Redact((url: SandboxUrl) => ({ ...url, headers: '[redacted]' }))
-  async url(port: number = HOOKS_PORT, expiresIn: number, signal: AbortSignal): Promise<SandboxUrl> {
+  @Redact((url: Omit<SandboxUrl, 'proxy'>) => ({ ...url, headers: '[redacted]' }))
+  async url(port: number = HOOKS_PORT, expiresIn: number, signal: AbortSignal): Promise<Omit<SandboxUrl, 'proxy'>> {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return lastValueFrom(throwError(() => new SandboxError(`Not a port this sandbox can serve: ${port}`)));
     }
