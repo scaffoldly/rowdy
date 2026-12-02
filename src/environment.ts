@@ -484,6 +484,12 @@ export class Environment implements ILoggable {
                           description:
                             "The Dockerfile the image was built from: its last stage's FROM is tagged on the build",
                         })
+                        // The Action's `name` input, as ROWDY_NAME: empty is none.
+                        .option('name', {
+                          type: 'string',
+                          description:
+                            "The image's name, before its architecture, memory and capabilities. Defaults to its repository's last part and its tag",
+                        })
                         .option('platform', {
                           type: 'string',
                           description: 'The platform to build for, from a multi-platform image',
@@ -500,7 +506,7 @@ export class Environment implements ILoggable {
                         .withImage(argv.image, layerSources(argv['layers-from']))
                         .withPlatform(argv.platform)
                         .withMemory(argv.memory)
-                        .withPrebuild();
+                        .withPrebuild(argv.name || undefined);
                       if (argv.dockerfile) image.withDockerfile(argv.dockerfile);
 
                       this._subscriptions.push(

@@ -90,8 +90,13 @@ rowdy create aws microvm --build --platform linux/arm64 --memory 1024 \
 - **`--dockerfile`:** the Dockerfile the image was built from, for its `from` tags below.
 - **`--memory`:** 512 (the default), 1024, 2048, 4096 or 8192. A VM's size comes from its image, so
   each memory size is its own image.
-- **The name** is the first 40 hex characters of the platform image's digest, a `-`, and the first
-  23 of the build-spec hash.
+- **`--name`:** the start of the image's name. In GitHub Actions, the Action's `name` input. Without
+  it, the image's repository's last part and its tag, like `sandbox-fedora`.
+- **The name** is `<name>-<arch>-<memory>-privileged`, like `sandbox-fedora-amd64-1024-privileged`:
+  lowercase letters, digits and `-`, 64 at most. `privileged` is its OS capabilities, all of them.
+  The name stays the same across rebuilds; what's built is a version of it.
+  - Each version's description says what it was built from: `sha256:<platform digest> spec:<hash>`,
+    the hash of the spec below.
   - The spec is what an image is asked to be built from:
     - the source's registry and repository, and its platform digest, not the tag it was asked for by,
       so a caller asking by any tag of the same image, or by digest, matches it
@@ -119,10 +124,15 @@ rowdy create aws microvm --build --platform linux/arm64 --memory 1024 \
 
   None of a sandbox's tags are set, so a prebuilt image is never listed or deleted as a sandbox.
 
-- **Run again**, it reuses an image built from the same spec. A change to any part of the spec
-  gives a new name and a new image. The image it replaces is left where it is. A new layer digest
-  or rowdy release isn't a change to the spec, so a fresh build has to be asked for by changing
-  the spec, or by deleting the image.
+- **Run again**, it reuses the version built from the same spec. A change to any part of the spec,
+  a new platform digest among it, makes a new version of the same image. A new layer digest or
+  rowdy release isn't a change to the spec, so a fresh build has to be asked for by changing the
+  spec, or by deleting the version.
+- **Old versions:** after a new version, all but the newest 10 are deleted (AWS takes 50 an image,
+  and deletes none). One a live VM runs is kept and logged, and deleted by a later build.
+- **A sandbox finds it** by its tags, the source's registry and repository, the architecture,
+  memory and capabilities, then the version whose description matches the spec it would build,
+  through `tag:GetResources` and `lambda:ListMicrovmImageVersions`.
 
 The output prints each layer with the digest it resolved to, and the image's ARN with `built` or
 `reused`. In GitHub Actions, these are also the `arn` and `status` outputs.

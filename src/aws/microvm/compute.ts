@@ -7,6 +7,7 @@ import {
   ListMicrovmsCommand,
   ListTagsCommand,
   paginateListMicrovmImages,
+  paginateListMicrovmImageVersions,
   paginateListMicrovms,
   ResumeMicrovmCommand,
   RunMicrovmCommand,
@@ -21,6 +22,7 @@ import {
   catchError,
   concat,
   concatMap,
+  defaultIfEmpty,
   defer,
   filter,
   first,
@@ -38,6 +40,7 @@ import {
   shareReplay,
   switchMap,
   fromEvent,
+  take,
   takeUntil,
   tap,
   throwError,
@@ -289,6 +292,10 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
   private microvms = new LambdaMicrovmsClient({ logger: this.clients, credentials: this.environment.credentials });
   private sts = new STSClient({ logger: this.clients, credentials: this.environment.credentials });
   private s3 = new S3Client({ logger: this.clients, credentials: this.environment.credentials });
+  private tagging = new ResourceGroupsTaggingAPIClient({
+    logger: this.clients,
+    credentials: this.environment.credentials,
+  });
 
   // Set for a sandbox started from a prebuilt image, which is its VM rather than an image of its own.
   private record?: PrebuiltRecord;
@@ -343,23 +350,37 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
       .withMeta(meta)
       .withWait(wait);
 
-    // An image prebuilt from exactly what this sandbox would build, found by its name with nothing copied.
+    // An image prebuilt from exactly what this sandbox would build, with nothing copied: the images of its repository,
+    // architecture, memory and capabilities, by their tags, then the version whose description says its spec.
     const prebuilt$ = this.image.prebuilt(false).pipe(
-      switchMap(({ name: prebuilt, hash }) =>
-        forkJoin({
-          Region: defer(() => this.microvms.config.region()),
-          Identity: defer(() => this.sts.send(new GetCallerIdentityCommand({}))),
-        }).pipe(
-          map(({ Region, Identity: { Account } }) => `arn:aws:lambda:${Region}:${Account}:microvm-image:${prebuilt}`),
-          switchMap((imageArn) =>
-            from(this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier: imageArn }))).pipe(
-              map(({ state, latestActiveImageVersion: imageVersion, tags }) =>
-                (state === 'CREATED' || state === 'UPDATED') && imageVersion && tags?.spec === hash
-                  ? { imageArn, imageVersion }
-                  : undefined
-              )
-            )
+      switchMap(({ tags, description }) =>
+        from(
+          paginateGetResources(
+            { client: this.tagging },
+            {
+              TagFilters: [
+                'registry',
+                'namespace',
+                'name',
+                'architecture',
+                'minimumMemoryInMiB',
+                'additionalOsCapabilities',
+              ].map((Key) => ({ Key, Values: [tags[Key]!] })),
+            }
           )
+        ).pipe(
+          concatMap(({ ResourceTagMappingList = [] }) => ResourceTagMappingList),
+          map(({ ResourceARN }) => ResourceARN!),
+          filter((imageArn) => imageArn.includes(':microvm-image:')),
+          concatMap((imageArn) =>
+            from(paginateListMicrovmImageVersions({ client: this.microvms }, { imageIdentifier: imageArn })).pipe(
+              concatMap(({ items = [] }) => items),
+              filter((version) => version.description === description && version.state === 'SUCCESSFUL'),
+              map(({ imageVersion }) => ({ imageArn, imageVersion: imageVersion! }))
+            )
+          ),
+          take(1),
+          defaultIfEmpty(undefined)
         )
       ),
       // None, or a lookup that fails for any reason, builds as it would without one.
