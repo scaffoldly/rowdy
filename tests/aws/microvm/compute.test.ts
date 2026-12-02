@@ -70,6 +70,12 @@ describe('aws microvm compute', () => {
       CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
       UpdateMicrovmImageCommand: () => ({ imageVersion: '2.0' }),
       GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL' }),
+      GetResourcesCommand: ({ ResourceARNList }) => ({
+        ResourceTagMappingList: ((ResourceARNList as string[] | undefined) ?? []).map((ResourceARN) => ({
+          ResourceARN,
+          Tags: [{ Key: 'run.rowdy.aws', Value: 'microvm' }],
+        })),
+      }),
     };
     const send: Client['send'] = async (command) => {
       const { name } = command.constructor;
@@ -78,12 +84,21 @@ describe('aws microvm compute', () => {
       if (!handler) throw new Error(`unexpected ${name}`);
       return handler(command.input);
     };
-    const { image } = compute as unknown as { image: Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts', Client> };
-    [image.iam, image.logs, image.microvms, image.s3, image.sts, compute['microvms'], compute['sts']].forEach(
-      (client) => {
-        (client as unknown as Client).send = send;
-      }
-    );
+    const { image } = compute as unknown as {
+      image: Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts' | 'tagging', Client>;
+    };
+    [
+      image.iam,
+      image.logs,
+      image.microvms,
+      image.s3,
+      image.sts,
+      image.tagging,
+      compute['microvms'],
+      compute['sts'],
+    ].forEach((client) => {
+      (client as unknown as Client).send = send;
+    });
     jest.spyOn(compute['image']['s3'].config, 'region').mockResolvedValue('us-east-1');
     jest.spyOn(compute['microvms'].config, 'region').mockResolvedValue('us-east-1');
     jest
@@ -238,6 +253,42 @@ describe('aws microvm compute', () => {
 
       expect(names(sent)).toContain('UpdateMicrovmImageCommand');
       expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    });
+
+    it('waits until tag search has a new image, so a list finds it', async () => {
+      let searched = 0;
+      const { compute, sent } = setup(
+        {
+          GetResourcesCommand: ({ ResourceARNList }) => ({
+            ResourceTagMappingList:
+              ++searched < 3
+                ? []
+                : ((ResourceARNList as string[] | undefined) ?? []).map((ResourceARN) => ({
+                    ResourceARN,
+                    Tags: [{ Key: 'run.rowdy.aws', Value: 'microvm' }],
+                  })),
+          }),
+        },
+        new SandboxEnvironment({ pollInterval: 10 })
+      );
+
+      await create(compute);
+
+      expect(searched).toBe(3);
+      expect(input(sent, 'GetResourcesCommand')).toEqual({ ResourceARNList: [IMAGE_ARN] });
+      const order = names(sent);
+      expect(order.indexOf('GetResourcesCommand')).toBeGreaterThan(order.indexOf('CreateMicrovmImageCommand'));
+    });
+
+    it('asks tag search nothing for an image it updates, whose tags it had', async () => {
+      const { compute, sent } = setup({
+        GetMicrovmImageCommand: () => ({ state: 'UPDATED', latestActiveImageVersion: '1.0' }),
+      });
+
+      await create(compute);
+
+      expect(names(sent)).toContain('UpdateMicrovmImageCommand');
+      expect(names(sent)).not.toContain('GetResourcesCommand');
     });
 
     it('reuses an image built from the same Dockerfile', async () => {

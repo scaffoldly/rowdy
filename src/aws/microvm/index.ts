@@ -23,6 +23,7 @@ import {
   UpdateMicrovmImageCommand,
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
+import { GetResourcesCommand, ResourceGroupsTaggingAPIClient } from '@aws-sdk/client-resource-groups-tagging-api';
 import { createHash } from 'crypto';
 import { DockerfileParser } from 'dockerfile-ast';
 import { readFileSync } from 'fs';
@@ -41,6 +42,7 @@ import {
   forkJoin,
   from,
   fromEvent,
+  iif,
   map,
   merge,
   Observable,
@@ -149,6 +151,7 @@ export class MicrovmImage extends AwsResource {
   private microvms = new LambdaMicrovmsClient({ logger: this, credentials: this.environment.credentials });
   private s3 = new S3Client({ logger: this, credentials: this.environment.credentials });
   private sts = new STSClient({ logger: this, credentials: this.environment.credentials });
+  private tagging = new ResourceGroupsTaggingAPIClient({ logger: this, credentials: this.environment.credentials });
 
   // Reactive Properties
   private Name = new BehaviorSubject<string>('sandbox');
@@ -769,6 +772,22 @@ export class MicrovmImage extends AwsResource {
                   throw error;
                 }),
               PROPAGATION
+            )
+          ),
+          // A new sandbox's image once tag search has its tags, which is how `list` finds it.
+          switchMap((created) =>
+            iif(
+              () => !image && spec.tags?.[COMPUTE_TAG] === 'microvm',
+              defer(() => this.tagging.send(new GetResourcesCommand({ ResourceARNList: [imageIdentifier] }))).pipe(
+                repeat({ delay: this.environment.pollInterval ?? POLL.delay }),
+                first(({ ResourceTagMappingList = [] }) =>
+                  ResourceTagMappingList.some(({ Tags = [] }) =>
+                    Tags.some(({ Key, Value }) => Key === COMPUTE_TAG && Value === 'microvm')
+                  )
+                ),
+                map(() => created)
+              ),
+              of(created)
             )
           ),
           switchMap(({ imageVersion }) =>

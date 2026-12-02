@@ -15,13 +15,8 @@ import {
   TerminateMicrovmCommand,
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  paginateListObjectsV2,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
+import { paginateGetResources, ResourceGroupsTaggingAPIClient } from '@aws-sdk/client-resource-groups-tagging-api';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
   catchError,
   concat,
@@ -146,8 +141,8 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
   @Attributes({ self: () => ({ 'rowdy.sandbox.runtime': 'aws.microvm' }) })
   async list(environment: SandboxEnvironment): Promise<MicrovmCompute[]> {
     const { credentials, log, signal } = environment;
-    // One ListTags per image, so a busy host is throttled: adaptive retries slow down until AWS lets them through.
-    const microvms = new LambdaMicrovmsClient({ credentials, retryMode: 'adaptive', maxAttempts: 8 });
+    const microvms = new LambdaMicrovmsClient({ credentials });
+    const tagging = new ResourceGroupsTaggingAPIClient({ credentials });
     const s3 = new S3Client({ credentials });
     const listed$ = forkJoin([
       from(paginateListMicrovms({ client: microvms }, {})).pipe(
@@ -158,31 +153,38 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
         concatMap(({ items = [] }) => items),
         toArray()
       ),
-      // Without a sandbox bucket, there are no sandboxes started from a prebuilt image.
-      ownedBucket(s3, log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
-        switchMap((Bucket) =>
-          from(paginateListObjectsV2({ client: s3 }, { Bucket, Prefix: RECORDS })).pipe(
-            concatMap(({ Contents = [] }) => Contents),
-            mergeMap(
-              ({ Key }) =>
-                from(s3.send(new GetObjectCommand({ Bucket, Key }))).pipe(
-                  switchMap(({ Body }) => Body!.transformToString()),
-                  map((text) => JSON.parse(text) as PrebuiltRecord)
-                ),
-              concurrency()
-            )
-          )
-        ),
-        toArray()
+      // Every sandbox image's tags, in pages: ListTags is one image a call, and the account throttles it, as a 400.
+      from(paginateGetResources({ client: tagging }, { TagFilters: [{ Key: COMPUTE_TAG, Values: ['microvm'] }] })).pipe(
+        concatMap(({ ResourceTagMappingList = [] }) => ResourceTagMappingList),
+        map(({ ResourceARN, Tags = [] }): [string, Record<string, string>] => [
+          ResourceARN!,
+          Object.fromEntries(Tags.map(({ Key, Value }) => [Key!, Value ?? ''])),
+        ]),
+        toArray(),
+        map((tagged) => new Map(tagged))
       ),
     ]).pipe(
-      switchMap(([vms, images, records]) =>
+      switchMap(([vms, images, tagged]) =>
         merge(
-          from(records).pipe(
-            map((record) => {
-              const live = vms.find(
-                ({ microvmId, state }) => microvmId === record.microvmId && state && !DEAD.includes(state)
-              );
+          // A sandbox started from a prebuilt image is its one live VM, its record kept by the VM's id: so only a live VM
+          // not on a sandbox's own image is looked for, and none without a sandbox bucket.
+          ownedBucket(s3, log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
+            switchMap((Bucket) =>
+              from(vms).pipe(
+                filter(({ state, imageArn }) => !!state && !DEAD.includes(state) && !tagged.has(imageArn!)),
+                mergeMap(
+                  ({ microvmId, state }) =>
+                    defer(() => s3.send(new GetObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))).pipe(
+                      switchMap(({ Body }) => Body!.transformToString()),
+                      map((text) => ({ record: JSON.parse(text) as PrebuiltRecord, state: state! })),
+                      // A VM with no record isn't a sandbox.
+                      catchError((error) => (error?.name === 'NoSuchKey' ? EMPTY : throwError(() => error)))
+                    ),
+                  concurrency()
+                )
+              )
+            ),
+            map(({ record, state }) => {
               const startedAt = new Date(record.startedAt);
               // As listed: its VM, by its record.
               return new MicrovmCompute(
@@ -195,63 +197,58 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
                   meta: record.meta,
                   memory: record.memory,
                   timeout: record.timeout,
-                  status: !live ? 'stopped' : ASLEEP.includes(live.state!) ? 'suspended' : 'running',
-                  startedAt: live ? startedAt : undefined,
-                  expiresAt: live ? new Date(startedAt.getTime() + LIFETIME * 1000) : undefined,
+                  status: ASLEEP.includes(state) ? 'suspended' : 'running',
+                  startedAt,
+                  expiresAt: new Date(startedAt.getTime() + LIFETIME * 1000),
                 }
               );
             })
           ),
           from(images).pipe(
-            // A deleted sandbox's image lingers for a while.
-            filter(({ state }) => state !== 'DELETING' && state !== 'DELETED'),
-            mergeMap(
-              ({ imageArn, name, state, latestActiveImageVersion }) =>
-                from(microvms.send(new ListTagsCommand({ Resource: imageArn }))).pipe(
-                  // An image of the account's own, not a sandbox, has no compute tag.
-                  filter(({ Tags }) => Tags?.[COMPUTE_TAG] === 'microvm'),
-                  map(({ Tags }) => {
-                    const [live] = vms.filter(
-                      ({ imageArn: arn, state }) => arn === imageArn && state && !DEAD.includes(state)
-                    );
-                    // As listed: its image, by its ARN.
-                    return new MicrovmCompute(
-                      this,
-                      environment,
-                      { imageArn: imageArn! },
-                      {
-                        name: name!,
-                        runtime: 'aws.microvm',
-                        meta: Object.fromEntries(
-                          Object.entries(Tags ?? {})
-                            .filter(([key]) => key.startsWith(META_TAG))
-                            .map(([key, value]) => [key.slice(META_TAG.length), value])
-                        ),
-                        memory: Tags?.[MEMORY_TAG] ? Number(Tags[MEMORY_TAG]) : undefined,
-                        timeout: Tags?.[TIMEOUT_TAG] ? Number(Tags[TIMEOUT_TAG]) * 1000 : undefined,
-                        status: state?.endsWith('FAILED')
-                          ? 'failed'
-                          : !latestActiveImageVersion || state?.endsWith('ING')
-                            ? 'pending'
-                            : !live
-                              ? 'stopped'
-                              : ASLEEP.includes(live.state!)
-                                ? 'suspended'
-                                : 'running',
-                        startedAt: live?.startedAt,
-                        expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
-                      }
-                    );
-                  })
-                ),
-              concurrency()
-            )
+            // A deleted sandbox's image lingers for a while. An image of the account's own, not a sandbox, has no compute
+            // tag, so it isn't tagged.
+            filter(({ state, imageArn }) => state !== 'DELETING' && state !== 'DELETED' && tagged.has(imageArn!)),
+            map(({ imageArn, name, state, latestActiveImageVersion }) => {
+              const Tags = tagged.get(imageArn!)!;
+              const [live] = vms.filter(
+                ({ imageArn: arn, state }) => arn === imageArn && state && !DEAD.includes(state)
+              );
+              // As listed: its image, by its ARN.
+              return new MicrovmCompute(
+                this,
+                environment,
+                { imageArn: imageArn! },
+                {
+                  name: name!,
+                  runtime: 'aws.microvm',
+                  meta: Object.fromEntries(
+                    Object.entries(Tags)
+                      .filter(([key]) => key.startsWith(META_TAG))
+                      .map(([key, value]) => [key.slice(META_TAG.length), value])
+                  ),
+                  memory: Tags[MEMORY_TAG] ? Number(Tags[MEMORY_TAG]) : undefined,
+                  timeout: Tags[TIMEOUT_TAG] ? Number(Tags[TIMEOUT_TAG]) * 1000 : undefined,
+                  status: state?.endsWith('FAILED')
+                    ? 'failed'
+                    : !latestActiveImageVersion || state?.endsWith('ING')
+                      ? 'pending'
+                      : !live
+                        ? 'stopped'
+                        : ASLEEP.includes(live.state!)
+                          ? 'suspended'
+                          : 'running',
+                  startedAt: live?.startedAt,
+                  expiresAt: live?.startedAt ? new Date(live.startedAt.getTime() + LIFETIME * 1000) : undefined,
+                }
+              );
+            })
           )
         )
       ),
       toArray(),
       finalize(() => {
         microvms.destroy();
+        tagging.destroy();
         s3.destroy();
       })
     );

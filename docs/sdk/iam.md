@@ -72,6 +72,12 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
       "Resource": "*"
     },
     {
+      "Sid": "FindSandboxImages",
+      "Effect": "Allow",
+      "Action": "tag:GetResources",
+      "Resource": "*"
+    },
+    {
       "Sid": "AwsNetworkConnectors",
       "Effect": "Allow",
       "Action": "lambda:PassNetworkConnector",
@@ -180,6 +186,10 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
 
 - **MicroVMs:** these sit under Lambda's `lambda:` prefix. `Resource` is `*` until the ARN forms each
   action takes are confirmed. `lambda:TagResource` is there because images are created with tags.
+- **Finding sandbox images:** `list` finds every sandbox image, with its tags, in one tag search,
+  `tag:GetResources` filtered on `run.rowdy.aws=microvm`, and `create` waits until that search has a new
+  sandbox's image. `tag:GetResources` can't be scoped, and returns tags only. `get` reads one image's tags
+  with `lambda:ListTags`.
 - **Network connectors:** each VM starts with two connectors AWS owns, `HTTP_INGRESS` for the endpoint
   rowdy calls and `INTERNET_EGRESS` for its internet access, like
   `arn:aws:lambda:us-east-1:aws:network-connector:aws-network-connector:HTTP_INGRESS`. Passing them
