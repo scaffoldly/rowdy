@@ -480,6 +480,36 @@ describe('SandboxUrlImpl', () => {
       expect(url['sandbox' as keyof typeof url]).toBe(sandbox);
     });
 
+    it('comes back as kept when its relay fails, and proxy forwards with its headers while they last', async () => {
+      const sandbox = { url: jest.fn().mockRejectedValue(new Error('relay down')) };
+
+      const url = await SandboxUrl.from({ json: kept(20 * 60_000, 40 * 60_000), get: async () => sandbox });
+
+      expect(url.headers['X-aws-proxy-auth']).toBe(TOKEN);
+      expect(url['sandbox' as keyof typeof url]).toBe(sandbox);
+      expect((await url.proxy(request())).status).toBe(200);
+      expect(seen[0]!.headers['x-aws-proxy-auth']).toBe(TOKEN);
+      expect(sandbox.url).toHaveBeenCalledTimes(2);
+    });
+
+    it('comes back as kept when its relay fails after it expired, and proxy is 502 once it fails again', async () => {
+      const sandbox = { url: jest.fn().mockRejectedValue(new Error('relay down')) };
+
+      const url = await SandboxUrl.from({ json: kept(-1000, 60 * 60_000), get: async () => sandbox });
+
+      expect((await url.proxy(request())).status).toBe(502);
+      expect(seen).toEqual([]);
+    });
+
+    it('still rejects as its get does', async () => {
+      await expect(
+        SandboxUrl.from({
+          json: kept(20 * 60_000, 40 * 60_000),
+          get: () => Promise.reject(new Error('Not a sandbox: box')),
+        })
+      ).rejects.toThrow('Not a sandbox: box');
+    });
+
     it("renews through it inside proxy, once past its half-life, with the relay's headers", async () => {
       const sandbox = relay();
       const url = await SandboxUrl.from({ json: kept(40 * 60_000, 20 * 60_000), get: async () => sandbox });
