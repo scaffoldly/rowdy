@@ -56,8 +56,12 @@ export class SandboxUrlImpl implements SandboxUrl {
       meta?: Record<string, string>;
       issuedAt?: Date | string;
     },
-    private readonly sandbox?: Pick<Sandbox<string>, 'url'> &
-      Partial<Pick<Sandbox<string>, 'name' | 'runtime' | 'meta'>>
+    private readonly sandbox?: {
+      url(
+        port: number,
+        options?: { signal?: AbortSignal }
+      ): Promise<Omit<SandboxUrl<Date | string>, 'proxy' | 'toJSON'>>;
+    } & Partial<Pick<Sandbox<string>, 'name' | 'runtime' | 'meta'>>
   ) {
     this.url = url;
     this.headers = { ...headers };

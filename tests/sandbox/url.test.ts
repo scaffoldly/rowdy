@@ -3,7 +3,8 @@ import type { AddressInfo } from 'net';
 import { gzipSync } from 'zlib';
 import { trace } from '@opentelemetry/api';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { SandboxUrl, SandboxUrlImpl } from '@scaffoldly/rowdy/sandbox/core';
+import { SandboxUrl } from '@scaffoldly/rowdy/sandbox/core';
+import { SandboxUrlImpl } from '../../src/sandbox/internal/url';
 
 const TOKEN = 'sekrit-token';
 
@@ -441,13 +442,12 @@ describe('SandboxUrlImpl', () => {
     });
     // A Worker's: where its credentials are, a sandbox's url(port) is made, and its JSON comes back.
     const relay = () => ({
-      url: jest.fn().mockResolvedValue(
-        new SandboxUrlImpl({
-          url: origin,
-          headers: { 'X-aws-proxy-auth': 'relayed-token', 'X-aws-proxy-port': '3000' },
-          expiresAt: new Date(Date.now() + 60 * 60_000),
-        })
-      ),
+      // Its fields alone, as JSON brings them back: expiresAt a string.
+      url: jest.fn().mockResolvedValue({
+        url: origin,
+        headers: { 'X-aws-proxy-auth': 'relayed-token', 'X-aws-proxy-port': '3000' },
+        expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+      }),
     });
 
     it('is made again with nothing to renew through when its get finds nothing', async () => {
@@ -474,6 +474,8 @@ describe('SandboxUrlImpl', () => {
 
       expect(sandbox.url).toHaveBeenCalledWith(3000);
       expect(url.headers['X-aws-proxy-auth']).toBe('relayed-token');
+      expect(url.expiresAt).toBeInstanceOf(Date);
+      expect(url.expiresAt.getTime()).toBeGreaterThan(Date.now());
       expect(url.toJSON()).toMatchObject({ name: 'box', runtime: 'local.firecracker', meta: { sub: 'github:1' } });
       expect(url['sandbox' as keyof typeof url]).toBe(sandbox);
     });

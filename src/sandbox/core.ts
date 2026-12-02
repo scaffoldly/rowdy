@@ -5,7 +5,7 @@
  *
  * @module
  */
-import type { Sandbox, SandboxLookup } from '.';
+import type { SandboxLookup } from '.';
 import { HOOKS_PORT } from '../aws/microvm/hooks';
 import { SandboxUrlImpl } from './internal/url';
 export { DEFAULTS, SANDBOX_MEMORY, SandboxError } from './internal/compute';
@@ -14,9 +14,6 @@ export { HOOKS_PORT };
 export { describeError, humanize, OUT_OF_REQUESTS, type ErrorDescription } from '../aws/errors';
 /** What a frame's `stream` says: a runtime's `exec` builds its frames with these. */
 export { EXEC_STREAM } from '../proxy/frames';
-
-/** A sandbox's URL, which proxies a request with its headers for a client that can't set them: in a Worker or in Node. */
-export { SandboxUrlImpl };
 
 /** Where to reach a port in the sandbox, and what to send with each request. */
 export interface SandboxUrl<T extends Date | string = Date> {
@@ -60,7 +57,19 @@ export const SandboxUrl = {
   }: {
     /** What it was kept as: its `toJSON()`. */
     json: ReturnType<SandboxUrl['toJSON']>;
-    get: (lookup: SandboxLookup<string>) => Promise<Pick<Sandbox<string>, 'url'> | undefined>;
+    /**
+     * What finds its sandbox, or anything that gives a fresh URL for its port, like a relay: `url()` may give its fields
+     * alone, `{ url, headers, expiresAt }`, as a relay's JSON has them.
+     */
+    get: (lookup: SandboxLookup<string>) => Promise<
+      | {
+          url(
+            port: number,
+            options?: { signal?: AbortSignal }
+          ): Promise<Omit<SandboxUrl<Date | string>, 'proxy' | 'toJSON'>>;
+        }
+      | undefined
+    >;
   }): Promise<SandboxUrl> => {
     const { name, runtime, meta, headers, expiresAt, issuedAt } = json;
     const sandbox = name && runtime ? await get({ name, runtime, meta }) : undefined;
@@ -70,7 +79,7 @@ export const SandboxUrl = {
     const renewAt = issued + (new Date(expiresAt).getTime() - issued) / 2;
     // What it renews to renews through the same, and is kept as the same sandbox's.
     return sandbox && !(Date.now() < renewAt) && port > 0 && port !== HOOKS_PORT
-      ? new SandboxUrlImpl({ name, runtime, meta, ...(await sandbox.url(port)).toJSON() }, sandbox)
+      ? new SandboxUrlImpl({ name, runtime, meta, ...(await sandbox.url(port)) }, sandbox)
       : new SandboxUrlImpl(json, sandbox);
   },
 };
