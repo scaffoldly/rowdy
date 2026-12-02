@@ -2362,16 +2362,16 @@ describe('sandbox', () => {
       const traced = await attributes('SandboxImpl.runCommand');
       expect(traced).toMatchObject({
         'rowdy.command.id': 'c-1',
-        'process.exit.code': 3,
+        'rowdy.command.exit.code': 3,
         'rowdy.command.truncated': true,
-        'process.command_line': 'ls',
-        'process.args_count': 3,
+        'rowdy.command.line': 'ls',
+        'rowdy.command.args.count': 3,
         'rowdy.command.detached': false,
         'rowdy.sandbox.name': 'box',
       });
       expect(JSON.stringify(traced)).not.toContain('sekrit-out');
       expect(JSON.stringify(traced)).not.toContain('sekrit-arg');
-      expect(traced).not.toHaveProperty(['process.command']);
+      expect(traced).not.toHaveProperty(['rowdy.command.cmd']);
     });
 
     it("spans a detached command's wait: how it ended and how much it wrote, never what", async () => {
@@ -2394,7 +2394,7 @@ describe('sandbox', () => {
       const traced = await attributes('SandboxImpl.waitCommand');
       expect(traced).toMatchObject({
         'rowdy.command.id': 'c-3',
-        'process.exit.code': 2,
+        'rowdy.command.exit.code': 2,
         'rowdy.command.truncated': false,
         'rowdy.command.stdout.bytes': 11,
         'rowdy.command.stderr.bytes': 6,
@@ -2414,11 +2414,11 @@ describe('sandbox', () => {
 
       const traced = await attributes('SandboxImpl.runCommand');
       expect(traced).toMatchObject({
-        'process.command': 'node',
-        'process.args_count': 3,
-        'process.working_directory': '/work',
+        'rowdy.command.cmd': 'node',
+        'rowdy.command.args.count': 3,
+        'rowdy.command.cwd': '/work',
       });
-      expect(traced).not.toHaveProperty(['process.command_line']);
+      expect(traced).not.toHaveProperty(['rowdy.command.line']);
       expect(JSON.stringify(traced)).not.toContain('sekrit-code');
     });
 
@@ -2467,7 +2467,7 @@ describe('sandbox', () => {
       const output = await attributes('SandboxImpl.output');
       expect(output).toMatchObject({
         'rowdy.command.id': 'c-9',
-        'process.exit.code': 0,
+        'rowdy.command.exit.code': 0,
         'rowdy.command.dropped': true,
       });
       expect(written).not.toHaveProperty(['rowdy.files.paths']);

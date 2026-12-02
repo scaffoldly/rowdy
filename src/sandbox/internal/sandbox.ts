@@ -63,18 +63,7 @@ import {
 import type { Exec, ExecFrame } from '../../api/types';
 import { SandboxEnvironment } from './environment';
 import { Attributes, maskUrl, Redact, Trace } from '../../log';
-import {
-  ATTR_CONTAINER_IMAGE_NAME,
-  ATTR_FILE_PATH,
-  ATTR_FILE_SIZE,
-  ATTR_PROCESS_ARGS_COUNT,
-  ATTR_PROCESS_COMMAND,
-  ATTR_PROCESS_COMMAND_LINE,
-  ATTR_PROCESS_EXIT_CODE,
-  ATTR_PROCESS_WORKING_DIRECTORY,
-  ATTR_URL_FULL,
-  ATTR_URL_PORT,
-} from './semconv';
+import { ATTR_CONTAINER_IMAGE_NAME, ATTR_FILE_PATH, ATTR_FILE_SIZE, ATTR_URL_FULL, ATTR_URL_PORT } from './semconv';
 import { humanize } from '../../aws/errors';
 import { LambdaRuntime } from '../../aws/lambda/compute';
 import { MicrovmRuntime } from '../../aws/microvm/compute';
@@ -481,18 +470,16 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     }),
     args: (command: string | RunCommandParams | DetachedRunCommandParams, args?: string[]) => ({
       // The string form's command, or the params form's cmd, as given: no args.
-      ...(typeof command === 'string'
-        ? { [ATTR_PROCESS_COMMAND_LINE]: command }
-        : { [ATTR_PROCESS_COMMAND]: command.cmd }),
-      // As OpenTelemetry counts them, the command included.
-      [ATTR_PROCESS_ARGS_COUNT]: 1 + ((typeof command === 'string' ? args : command.args)?.length ?? 0),
-      [ATTR_PROCESS_WORKING_DIRECTORY]: typeof command === 'string' ? undefined : command.cwd,
+      ...(typeof command === 'string' ? { 'rowdy.command.line': command } : { 'rowdy.command.cmd': command.cmd }),
+      // The command included.
+      'rowdy.command.args.count': 1 + ((typeof command === 'string' ? args : command.args)?.length ?? 0),
+      'rowdy.command.cwd': typeof command === 'string' ? undefined : command.cwd,
       'rowdy.command.detached': typeof command !== 'string' && !!command.detached,
     }),
     // A detached command has no exit code yet.
     result: ({ cmdId, exitCode, truncated }: CommandFinished | Command) => ({
       'rowdy.command.id': cmdId,
-      [ATTR_PROCESS_EXIT_CODE]: exitCode,
+      'rowdy.command.exit.code': exitCode,
       'rowdy.command.truncated': truncated,
     }),
   })
@@ -607,14 +594,14 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     }),
     args: (cmdId: string) => ({ 'rowdy.command.id': cmdId }),
     result: ([{ exitCode, truncated }, bytes]: [CommandFinished, OutputBytes | undefined]) => ({
-      [ATTR_PROCESS_EXIT_CODE]: exitCode,
+      'rowdy.command.exit.code': exitCode,
       'rowdy.command.truncated': truncated,
       'rowdy.command.stdout.bytes': bytes?.stdout,
       'rowdy.command.stderr.bytes': bytes?.stderr,
     }),
   })
   private async waitCommand(
-    cmdId: string,
+    _cmdId: string,
     bytes$: Observable<OutputBytes | undefined>,
     wait: () => Promise<CommandFinished>
   ): Promise<[CommandFinished, OutputBytes | undefined]> {
@@ -733,7 +720,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     args: (cmdId: string) => ({ 'rowdy.command.id': cmdId }),
     // Never the text it read: that's the sandbox's.
     result: ({ exitCode, dropped }: CommandOutput) => ({
-      [ATTR_PROCESS_EXIT_CODE]: exitCode,
+      'rowdy.command.exit.code': exitCode,
       'rowdy.command.dropped': dropped,
     }),
   })
