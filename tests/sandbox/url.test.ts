@@ -250,7 +250,7 @@ describe('SandboxUrlImpl', () => {
       const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
       const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl(target(), sandbox)));
 
-      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'meta', 'name', 'runtime', 'url']);
+      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'issuedAt', 'meta', 'name', 'runtime', 'url']);
       expect(typeof kept.expiresAt).toBe('string');
       const again = new SandboxUrlImpl(kept);
       expect(again.expiresAt).toBeInstanceOf(Date);
@@ -266,6 +266,7 @@ describe('SandboxUrlImpl', () => {
         url: origin,
         headers: { 'X-aws-proxy-auth': TOKEN, 'X-aws-proxy-port': '3000' },
         expiresAt: at.toISOString(),
+        issuedAt: expect.any(String),
       });
     });
 
@@ -288,7 +289,7 @@ describe('SandboxUrlImpl', () => {
       const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl(target(), sandbox)));
       const again = JSON.parse(JSON.stringify(new SandboxUrlImpl(kept)));
 
-      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'meta', 'name', 'runtime', 'url']);
+      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'issuedAt', 'meta', 'name', 'runtime', 'url']);
       expect(again).toEqual(kept);
     });
   });
@@ -362,6 +363,69 @@ describe('SandboxUrlImpl', () => {
 
       expect((await url.proxy(request())).status).toBe(403);
       expect(sandbox.url).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('its half-life, with its sandbox', () => {
+    const renewed = () => ({
+      url: origin,
+      headers: { 'X-aws-proxy-auth': 'renewed-token', 'X-aws-proxy-port': '3000' },
+      expiresAt: new Date(Date.now() + 60 * 60_000),
+    });
+    const sandboxed = (url = jest.fn().mockResolvedValue(renewed())) => ({
+      name: 'box',
+      runtime: 'aws.microvm',
+      meta: {},
+      url,
+    });
+
+    it("doesn't renew before halfway", async () => {
+      const sandbox = sandboxed();
+      const url = new SandboxUrlImpl(
+        { ...target(new Date(Date.now() + 40 * 60_000)), issuedAt: new Date(Date.now() - 20 * 60_000) },
+        sandbox
+      );
+
+      await url.proxy(request());
+
+      expect(sandbox.url).not.toHaveBeenCalled();
+      expect(seen[0]!.headers['x-aws-proxy-auth']).toBe(TOKEN);
+    });
+
+    it('renews past halfway, still before it expires, and forwards with what it renewed', async () => {
+      const sandbox = sandboxed();
+      const url = new SandboxUrlImpl(
+        { ...target(new Date(Date.now() + 20 * 60_000)), issuedAt: new Date(Date.now() - 40 * 60_000) },
+        sandbox
+      );
+
+      await url.proxy(request());
+
+      expect(sandbox.url).toHaveBeenCalledTimes(1);
+      expect(seen[0]!.headers['x-aws-proxy-auth']).toBe('renewed-token');
+      expect(url.issuedAt.getTime()).toBeGreaterThan(Date.now() - 1000);
+    });
+
+    it('forwards with its own headers when renewing fails before they expire, and tries again next time', async () => {
+      const sandbox = sandboxed(jest.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce(renewed()));
+      const url = new SandboxUrlImpl(
+        { ...target(new Date(Date.now() + 20 * 60_000)), issuedAt: new Date(Date.now() - 40 * 60_000) },
+        sandbox
+      );
+
+      expect((await url.proxy(request())).status).toBe(200);
+      expect(seen[0]!.headers['x-aws-proxy-auth']).toBe(TOKEN);
+      await url.proxy(request());
+      expect(seen[1]!.headers['x-aws-proxy-auth']).toBe('renewed-token');
+    });
+
+    it('keeps when it was issued as JSON, and renews from it once made again', () => {
+      const issuedAt = new Date(Date.now() - 40 * 60_000);
+
+      const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl({ ...target(), issuedAt })));
+
+      expect(kept.issuedAt).toBe(issuedAt.toISOString());
+      expect(new SandboxUrlImpl(kept).issuedAt).toEqual(issuedAt);
     });
   });
 

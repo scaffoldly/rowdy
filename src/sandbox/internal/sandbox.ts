@@ -718,7 +718,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
     return this.compute.url(port, options?.expiresIn ?? 60, signal).then(
-      // Its sandbox, to renew it once it expires.
+      // Its sandbox, to renew it past its half-life.
       (url) => new SandboxUrlImpl(url, this),
       (error) => {
         throw humanize(error);

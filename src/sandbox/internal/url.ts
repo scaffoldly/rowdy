@@ -25,7 +25,7 @@ const TEXT = { 'content-type': 'text/plain; charset=utf-8' };
 /**
  * A sandbox's URL for one port: its endpoint, the headers that let a request through, and when they stop working. Its
  * fields are its only own enumerable properties, so JSON keeps them and nothing else: its sandbox's name and runtime
- * among them, never the sandbox. Given its sandbox, as `url()` gives it, it renews its headers once they expire.
+ * among them, never the sandbox. Given its sandbox, as `url()` gives it, it renews its headers past their half-life.
  * `new SandboxUrlImpl(JSON.parse(stored))` makes it again with no sandbox to ask, and `SandboxUrl.fromJSON` with it.
  */
 export class SandboxUrlImpl implements SandboxUrl {
@@ -35,6 +35,8 @@ export class SandboxUrlImpl implements SandboxUrl {
   readonly name?: string;
   readonly runtime?: string;
   readonly meta?: Record<string, string>;
+  /** When its headers were made: it renews them past halfway to `expiresAt`. */
+  issuedAt: Date;
   // One renewal for every request that finds it expired at once.
   private renewal?: Promise<void>;
 
@@ -46,10 +48,12 @@ export class SandboxUrlImpl implements SandboxUrl {
       name,
       runtime,
       meta,
+      issuedAt,
     }: Omit<SandboxUrl<Date | string>, 'proxy' | 'toJSON'> & {
       name?: string;
       runtime?: string;
       meta?: Record<string, string>;
+      issuedAt?: Date | string;
     },
     private readonly sandbox?: Pick<Sandbox<string>, 'url' | 'name' | 'runtime' | 'meta'>
   ) {
@@ -60,6 +64,8 @@ export class SandboxUrlImpl implements SandboxUrl {
     if (sandbox?.name ?? name) this.name = sandbox?.name ?? name;
     if (sandbox?.runtime ?? runtime) this.runtime = sandbox?.runtime ?? runtime;
     if (sandbox?.meta ?? meta) this.meta = { ...(sandbox?.meta ?? meta) };
+    // Without one, as made just now: it renews no sooner than it expires.
+    this.issuedAt = issuedAt === undefined ? new Date() : new Date(issuedAt);
     Object.defineProperties(this, {
       sandbox: { enumerable: false },
       renewal: { enumerable: false, writable: true, value: undefined },
@@ -67,12 +73,13 @@ export class SandboxUrlImpl implements SandboxUrl {
   }
 
   toJSON(): ReturnType<SandboxUrl['toJSON']> {
-    const { url, headers, expiresAt, name, runtime, meta } = this;
+    const { url, headers, expiresAt, issuedAt, name, runtime, meta } = this;
     // An invalid date's is null, which comes back as one long expired.
     return {
       url,
       headers,
       expiresAt: expiresAt.toJSON(),
+      issuedAt: issuedAt.toJSON(),
       ...(name && { name }),
       ...(runtime && { runtime }),
       ...(meta && { meta }),
@@ -81,7 +88,8 @@ export class SandboxUrlImpl implements SandboxUrl {
 
   /**
    * `request` forwarded here with these headers, for a client that can't set them, like a browser: its path, query,
-   * method and body kept, and the response streamed back. 410 once expired, and 403 for rowdy's own port, HOOKS_PORT,
+   * method and body kept, and the response streamed back. Renewed past its half-life with its sandbox, and 410 once
+   * expired without one; 403 for rowdy's own port, HOOKS_PORT,
    * or none, without asking it; 502 when it can't be reached; a WebSocket upgrade passed through in a Worker, and 501
    * in Node, whose `fetch` can't upgrade. Its span is on the host's global OpenTelemetry tracer, never with the token,
    * so loading this stays small.
@@ -102,29 +110,35 @@ export class SandboxUrlImpl implements SandboxUrl {
               span.setAttribute('rowdy.proxy.status', 403);
               return new Response("This sandbox port can't be proxied.\n", { status: 403, headers: TEXT });
             }
-            // An invalid date is an expired one. With its sandbox, renewed; without, a Worker's say, it can't be.
-            if (!(this.expiresAt.getTime() > Date.now())) {
-              if (!this.sandbox) {
-                span.setAttribute('rowdy.proxy.status', 410);
-                return new Response('This link has expired.\n', { status: 410, headers: TEXT });
-              }
+            // An invalid date is an expired one. Without its sandbox, a Worker's say, it can't be renewed.
+            if (!(this.expiresAt.getTime() > Date.now()) && !this.sandbox) {
+              span.setAttribute('rowdy.proxy.status', 410);
+              return new Response('This link has expired.\n', { status: 410, headers: TEXT });
+            }
+            // With it, renewed past its half-life, so a link in use never reaches its end.
+            const issued = this.issuedAt.getTime();
+            if (this.sandbox && !(Date.now() < issued + (this.expiresAt.getTime() - issued) / 2)) {
               this.renewal ??= this.sandbox
                 .url(Number(port), { signal: options?.signal })
                 .then(({ url, headers, expiresAt }) => {
                   this.url = url;
                   this.headers = { ...headers };
                   this.expiresAt = new Date(expiresAt);
+                  this.issuedAt = new Date();
                 })
                 .finally(() => (this.renewal = undefined));
               try {
                 await this.renewal;
+                span.setAttribute('rowdy.proxy.renewed', true);
               } catch (error) {
                 if (options?.signal?.aborted) throw error;
-                span.setAttribute('rowdy.proxy.status', 502);
-                // Never the error itself, which can say what was sent.
-                return new Response('The link could not be renewed.\n', { status: 502, headers: TEXT });
+                // Its headers still work until they expire: a renewal that fails before then is tried again later.
+                if (!(this.expiresAt.getTime() > Date.now())) {
+                  span.setAttribute('rowdy.proxy.status', 502);
+                  // Never the error itself, which can say what was sent.
+                  return new Response('The link could not be renewed.\n', { status: 502, headers: TEXT });
+                }
               }
-              span.setAttribute('rowdy.proxy.renewed', true);
             }
 
             const worker = typeof (globalThis as { WebSocketPair?: unknown }).WebSocketPair !== 'undefined';

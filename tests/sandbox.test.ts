@@ -1451,6 +1451,7 @@ describe('sandbox', () => {
         name: sandbox.name,
         runtime: 'aws.microvm',
         meta: sandbox.meta,
+        issuedAt: expect.any(String),
       });
     });
 
@@ -1458,7 +1459,8 @@ describe('sandbox', () => {
       const STORED = {
         url: 'https://vm.example',
         headers: { 'X-aws-proxy-auth': 't', 'X-aws-proxy-port': '3000' },
-        expiresAt: new Date(0).toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        issuedAt: new Date(Date.now() - 1000).toISOString(),
         name: 'box',
         runtime: 'aws.microvm',
         meta: { sub: 'github:1' },
@@ -1479,7 +1481,8 @@ describe('sandbox', () => {
         });
         expect(url).toBeInstanceOf(SandboxUrlImpl);
         expect(url['sandbox' as keyof typeof url]).toBe(found);
-        expect(url.expiresAt).toEqual(new Date(0));
+        expect(url.expiresAt).toEqual(new Date(STORED.expiresAt));
+        expect(found.url).not.toHaveBeenCalled();
         expect(url.toJSON()).toEqual(STORED);
       });
 
@@ -1502,6 +1505,48 @@ describe('sandbox', () => {
         expect(url).toBeInstanceOf(SandboxUrlImpl);
         expect(url['sandbox' as keyof typeof url]).toBeUndefined();
       });
+
+      it('renews one kept past its half-life right away, still before it expires', async () => {
+        const fresh = new SandboxUrlImpl({ ...STORED, headers: { 'X-aws-proxy-port': '3000' } });
+        const found = { name: 'box', runtime: 'aws.microvm', meta: {}, url: jest.fn().mockResolvedValue(fresh) };
+        jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+
+        const url = await SandboxUrl.fromJSON({
+          ...STORED,
+          issuedAt: new Date(Date.now() - 40 * 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 20 * 60_000).toISOString(),
+        });
+
+        expect(found.url).toHaveBeenCalledWith(3000);
+        expect(url).toBe(fresh);
+      });
+
+      it('renews one kept expired right away, for its port, so it works without a request to renew it', async () => {
+        const fresh = new SandboxUrlImpl({ ...STORED, headers: { 'X-aws-proxy-port': '3000' } });
+        const found = { name: 'box', runtime: 'aws.microvm', meta: {}, url: jest.fn().mockResolvedValue(fresh) };
+        jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+
+        const url = await SandboxUrl.fromJSON({ ...STORED, expiresAt: new Date(0).toISOString() });
+
+        expect(found.url).toHaveBeenCalledWith(3000);
+        expect(url).toBe(fresh);
+      });
+
+      it.each([
+        ["rowdy's own port", { 'X-aws-proxy-auth': 't', 'X-aws-proxy-port': '32768' }],
+        ["no port, which is url()'s default, rowdy's own", { 'X-aws-proxy-auth': 't' }],
+      ])(
+        'never renews one kept expired for %s, which would mint a token that runs any command as root',
+        async (_, headers) => {
+          const found = { name: 'box', runtime: 'aws.microvm', meta: {}, url: jest.fn() };
+          jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+
+          const url = await SandboxUrl.fromJSON({ ...STORED, headers, expiresAt: new Date(0).toISOString() });
+
+          expect(found.url).not.toHaveBeenCalled();
+          expect(url).toBeInstanceOf(SandboxUrlImpl);
+        }
+      );
     });
 
     it('asks for a 60 minute token unless told otherwise', async () => {
