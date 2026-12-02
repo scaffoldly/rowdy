@@ -1465,71 +1465,68 @@ describe('sandbox', () => {
         runtime: 'aws.microvm',
         meta: { sub: 'github:1' },
       };
+      const sandboxed = (url = jest.fn()) => ({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url });
 
-      it('makes a kept URL again with its sandbox, by the name, runtime and meta it kept, given only credentials', async () => {
-        const found = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
-        const get = jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+      it('makes a kept URL again with what get finds by the name, runtime and meta it kept: Sandbox.get, here', async () => {
+        const found = sandboxed();
+        const sandboxGet = jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
         const credentials = jest.fn();
 
-        const url = await SandboxUrl.fromJSON(JSON.parse(JSON.stringify(STORED)), { credentials });
+        const url = await SandboxUrl.fromJSON({
+          json: JSON.parse(JSON.stringify(STORED)),
+          get: ({ name, meta }) => Sandbox.get({ name, meta, runtime: 'aws.microvm', credentials }),
+        });
 
-        expect(get).toHaveBeenCalledWith({
-          credentials,
+        expect(sandboxGet).toHaveBeenCalledWith({
           name: 'box',
-          runtime: 'aws.microvm',
           meta: { sub: 'github:1' },
+          runtime: 'aws.microvm',
+          credentials,
         });
         expect(url).toBeInstanceOf(SandboxUrlImpl);
         expect(url['sandbox' as keyof typeof url]).toBe(found);
-        expect(url.expiresAt).toEqual(new Date(STORED.expiresAt));
         expect(found.url).not.toHaveBeenCalled();
         expect(url.toJSON()).toEqual(STORED);
       });
 
-      it("rejects as get does for a sandbox whose meta isn't the one kept", async () => {
-        jest.spyOn(SandboxImpl, 'get').mockRejectedValue(new SandboxError('Not a sandbox: box'));
+      it('rejects as its get does', async () => {
+        const get = jest.fn().mockRejectedValue(new SandboxError('Not a sandbox: box'));
 
-        await expect(SandboxUrl.fromJSON(STORED)).rejects.toThrow('Not a sandbox: box');
+        await expect(SandboxUrl.fromJSON({ json: STORED, get })).rejects.toThrow('Not a sandbox: box');
       });
 
       it.each([
         ['without its name', { ...STORED, name: undefined }],
         ['without its runtime', { ...STORED, runtime: undefined }],
-        ["for a host's own runtime", { ...STORED, runtime: 'local.firecracker' }],
-      ])('makes one kept %s again with no sandbox, finding none', async (_, stored) => {
-        const get = jest.spyOn(SandboxImpl, 'get');
+      ])('makes one kept %s again with no sandbox, asking get nothing', async (_, stored) => {
+        const get = jest.fn();
 
-        const url = await SandboxUrl.fromJSON(stored);
+        const url = await SandboxUrl.fromJSON({ json: stored, get });
 
         expect(get).not.toHaveBeenCalled();
         expect(url).toBeInstanceOf(SandboxUrlImpl);
         expect(url['sandbox' as keyof typeof url]).toBeUndefined();
       });
 
-      it('renews one kept past its half-life right away, still before it expires', async () => {
+      it.each([
+        [
+          'past its half-life, still before it expires',
+          {
+            issuedAt: new Date(Date.now() - 40 * 60_000).toISOString(),
+            expiresAt: new Date(Date.now() + 20 * 60_000).toISOString(),
+          },
+        ],
+        ['expired', { expiresAt: new Date(0).toISOString() }],
+      ])('renews one kept %s right away, for its port, through what get found', async (_, times) => {
         const fresh = new SandboxUrlImpl({ ...STORED, headers: { 'X-aws-proxy-port': '3000' } });
-        const found = { name: 'box', runtime: 'aws.microvm', meta: {}, url: jest.fn().mockResolvedValue(fresh) };
-        jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+        const found = sandboxed(jest.fn().mockResolvedValue(fresh));
 
-        const url = await SandboxUrl.fromJSON({
-          ...STORED,
-          issuedAt: new Date(Date.now() - 40 * 60_000).toISOString(),
-          expiresAt: new Date(Date.now() + 20 * 60_000).toISOString(),
-        });
+        const url = await SandboxUrl.fromJSON({ json: { ...STORED, ...times }, get: async () => found });
 
         expect(found.url).toHaveBeenCalledWith(3000);
-        expect(url).toBe(fresh);
-      });
-
-      it('renews one kept expired right away, for its port, so it works without a request to renew it', async () => {
-        const fresh = new SandboxUrlImpl({ ...STORED, headers: { 'X-aws-proxy-port': '3000' } });
-        const found = { name: 'box', runtime: 'aws.microvm', meta: {}, url: jest.fn().mockResolvedValue(fresh) };
-        jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
-
-        const url = await SandboxUrl.fromJSON({ ...STORED, expiresAt: new Date(0).toISOString() });
-
-        expect(found.url).toHaveBeenCalledWith(3000);
-        expect(url).toBe(fresh);
+        expect(url.headers).toEqual(fresh.headers);
+        expect(url['sandbox' as keyof typeof url]).toBe(found);
+        expect(url.toJSON()).toMatchObject({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' } });
       });
 
       it.each([
@@ -1538,10 +1535,12 @@ describe('sandbox', () => {
       ])(
         'never renews one kept expired for %s, which would mint a token that runs any command as root',
         async (_, headers) => {
-          const found = { name: 'box', runtime: 'aws.microvm', meta: {}, url: jest.fn() };
-          jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+          const found = sandboxed();
 
-          const url = await SandboxUrl.fromJSON({ ...STORED, headers, expiresAt: new Date(0).toISOString() });
+          const url = await SandboxUrl.fromJSON({
+            json: { ...STORED, headers, expiresAt: new Date(0).toISOString() },
+            get: async () => found,
+          });
 
           expect(found.url).not.toHaveBeenCalled();
           expect(url).toBeInstanceOf(SandboxUrlImpl);

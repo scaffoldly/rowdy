@@ -1,6 +1,7 @@
 /* eslint-disable no-restricted-globals -- a Worker loads this: routes.ts's URI brings fs, path and the rest, and WHATWG URL is all it has. */
 import { SpanStatusCode, trace } from '@opentelemetry/api';
-import type { Sandbox, SandboxUrl } from '..';
+import type { Sandbox } from '..';
+import type { SandboxUrl } from '../core';
 import { HOOKS_PORT } from '../../aws/microvm/hooks';
 import { ATTR_URL_PORT } from './semconv';
 
@@ -55,7 +56,8 @@ export class SandboxUrlImpl implements SandboxUrl {
       meta?: Record<string, string>;
       issuedAt?: Date | string;
     },
-    private readonly sandbox?: Pick<Sandbox<string>, 'url' | 'name' | 'runtime' | 'meta'>
+    private readonly sandbox?: Pick<Sandbox<string>, 'url'> &
+      Partial<Pick<Sandbox<string>, 'name' | 'runtime' | 'meta'>>
   ) {
     this.url = url;
     this.headers = { ...headers };

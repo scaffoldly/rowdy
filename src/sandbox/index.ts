@@ -4,8 +4,7 @@ import type { CdkInstrumentationOptions, CdkOptions } from '../log';
 import type { ByName, SANDBOX_MEMORY, WithRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
-import { HOOKS_PORT } from '../aws/microvm/hooks';
-import { SandboxUrlImpl } from './internal/url';
+import type { SandboxUrl } from './core';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
 import { createNoopLogger, type LoggerProvider } from '@opentelemetry/api-logs';
 
@@ -238,33 +237,6 @@ export interface UrlOptions {
   signal?: AbortSignal;
 }
 
-/** Where to reach a port in the sandbox, and what to send with each request. */
-export interface SandboxUrl<T extends Date | string = Date> {
-  /** The VM's endpoint, `https://…`. */
-  url: string;
-  /** Send both with every request: `X-aws-proxy-auth`, a token for this port only, and `X-aws-proxy-port`. */
-  headers: Record<string, string>;
-  /** When the token stops working. AWS takes it for about a minute longer, so a clock a little behind is fine. */
-  expiresAt: T;
-  /**
-   * `request` forwarded to `url` with `headers`, for a client that can't set them, like a browser, and the response
-   * streamed back: renewed past its half-life where it has its sandbox, 410 once expired where it hasn't, and 403 for
-   * rowdy's own port, without asking; never the headers in a response.
-   */
-  proxy(request: Request, options?: { signal?: AbortSignal }): Promise<Response>;
-  /**
-   * Its fields as JSON keeps them, `expiresAt` an ISO string, with its sandbox's `name`, `runtime` and `meta` when it came
-   * from one: all `SandboxUrl.fromJSON` needs to make it again, but its runtime's options, like credentials.
-   */
-  toJSON(): Omit<SandboxUrl<string>, 'proxy' | 'toJSON'> & {
-    /** When its headers were made: it renews them past halfway to `expiresAt`. */
-    issuedAt?: string;
-    name?: string;
-    runtime?: string;
-    meta?: Record<string, string>;
-  };
-}
-
 export type Command = Omit<Exec, 'frames'>;
 export type CommandFinished = Omit<ExecFinished, 'frames'>;
 export type CommandOutput = ExecOutput;
@@ -380,35 +352,4 @@ export const Sandbox: SandboxFactory<Runtimes> = {
   get: (lookup) => SandboxImpl.get(lookup),
   list: (options) => SandboxImpl.list(options),
   delete: (lookup) => SandboxImpl.delete(lookup),
-};
-
-/** A `SandboxUrl` made again. */
-export const SandboxUrl = {
-  /**
-   * A `SandboxUrl` kept as JSON, its `toJSON()`, made again with its sandbox, found by the name, runtime and meta kept
-   * with it, so it renews its headers past their half-life, and already renewed when they're past it. `options` are its runtime's,
-   * as `Runtimes` has them, like its credentials: the one thing JSON doesn't keep. One kept
-   * without its sandbox's name and runtime, or for a runtime of a host's own, is made again without one, and can't
-   * renew.
-   */
-  fromJSON: async <N extends Runtime = Runtime>(
-    json: ReturnType<SandboxUrl['toJSON']>,
-    options?: Runtimes[N]
-  ): Promise<SandboxUrl> => {
-    const { name, runtime, meta, headers, expiresAt, issuedAt } = json;
-    // Only rowdy's own runtimes are found by name: one of a host's own is the host's to find.
-    const sandbox =
-      name && (runtime === 'aws.microvm' || runtime === 'aws.lambda')
-        ? await SandboxImpl.get({ ...options, name, runtime, meta })
-        : undefined;
-    // Past its half-life, or expired without one kept, renewed now, so what comes back works without a request to renew
-    // it. Never for rowdy's own port, or none, which is url()'s default and that port: a stash mustn't mint a token that
-    // runs any command as root.
-    const port = Number(Object.entries(headers).find(([key]) => key.toLowerCase() === 'x-aws-proxy-port')?.[1]);
-    const issued = new Date(issuedAt ?? expiresAt).getTime();
-    const renewAt = issued + (new Date(expiresAt).getTime() - issued) / 2;
-    return sandbox && !(Date.now() < renewAt) && port > 0 && port !== HOOKS_PORT
-      ? sandbox.url(port)
-      : new SandboxUrlImpl(json, sandbox);
-  },
 };

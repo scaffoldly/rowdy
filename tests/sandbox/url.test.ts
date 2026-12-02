@@ -3,7 +3,7 @@ import type { AddressInfo } from 'net';
 import { gzipSync } from 'zlib';
 import { trace } from '@opentelemetry/api';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { SandboxUrlImpl } from '@scaffoldly/rowdy/sandbox/core';
+import { SandboxUrl, SandboxUrlImpl } from '@scaffoldly/rowdy/sandbox/core';
 
 const TOKEN = 'sekrit-token';
 
@@ -426,6 +426,67 @@ describe('SandboxUrlImpl', () => {
 
       expect(kept.issuedAt).toBe(issuedAt.toISOString());
       expect(new SandboxUrlImpl(kept).issuedAt).toEqual(issuedAt);
+    });
+  });
+
+  describe("sandbox/core's SandboxUrl.fromJSON, with a relay for a get", () => {
+    const kept = (expiresIn: number, issuedAgo: number) => ({
+      ...new SandboxUrlImpl({
+        ...target(new Date(Date.now() + expiresIn)),
+        issuedAt: new Date(Date.now() - issuedAgo),
+        name: 'box',
+        runtime: 'local.firecracker',
+        meta: { sub: 'github:1' },
+      }).toJSON(),
+    });
+    // A Worker's: where its credentials are, a sandbox's url(port) is made, and its JSON comes back.
+    const relay = () => ({
+      url: jest.fn().mockResolvedValue(
+        new SandboxUrlImpl({
+          url: origin,
+          headers: { 'X-aws-proxy-auth': 'relayed-token', 'X-aws-proxy-port': '3000' },
+          expiresAt: new Date(Date.now() + 60 * 60_000),
+        })
+      ),
+    });
+
+    it('is made again with nothing to renew through when its get finds nothing', async () => {
+      const url = await SandboxUrl.fromJSON({ json: kept(-1000, 60 * 60_000), get: async () => undefined });
+
+      expect(url['sandbox' as keyof typeof url]).toBeUndefined();
+      expect((await url.proxy(request())).status).toBe(410);
+    });
+
+    it('asks its get for the name, runtime and meta it kept, of any runtime', async () => {
+      const sandbox = relay();
+      const get = jest.fn().mockResolvedValue(sandbox);
+
+      await SandboxUrl.fromJSON({ json: kept(40 * 60_000, 20 * 60_000), get });
+
+      expect(get).toHaveBeenCalledWith({ name: 'box', runtime: 'local.firecracker', meta: { sub: 'github:1' } });
+      expect(sandbox.url).not.toHaveBeenCalled();
+    });
+
+    it('comes back renewed through it when past its half-life, and renews through it again', async () => {
+      const sandbox = relay();
+
+      const url = await SandboxUrl.fromJSON({ json: kept(20 * 60_000, 40 * 60_000), get: async () => sandbox });
+
+      expect(sandbox.url).toHaveBeenCalledWith(3000);
+      expect(url.headers['X-aws-proxy-auth']).toBe('relayed-token');
+      expect(url.toJSON()).toMatchObject({ name: 'box', runtime: 'local.firecracker', meta: { sub: 'github:1' } });
+      expect(url['sandbox' as keyof typeof url]).toBe(sandbox);
+    });
+
+    it("renews through it inside proxy, once past its half-life, with the relay's headers", async () => {
+      const sandbox = relay();
+      const url = await SandboxUrl.fromJSON({ json: kept(40 * 60_000, 20 * 60_000), get: async () => sandbox });
+      Object.assign(url, { issuedAt: new Date(Date.now() - 50 * 60_000) });
+
+      await url.proxy(request());
+
+      expect(sandbox.url).toHaveBeenCalledTimes(1);
+      expect(seen[0]!.headers['x-aws-proxy-auth']).toBe('relayed-token');
     });
   });
 

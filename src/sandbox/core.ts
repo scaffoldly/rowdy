@@ -5,11 +5,76 @@
  *
  * @module
  */
+import type { Sandbox } from '.';
+import { HOOKS_PORT } from '../aws/microvm/hooks';
+import { SandboxUrlImpl } from './internal/url';
 export { DEFAULTS, SANDBOX_MEMORY, SandboxError } from './internal/compute';
 /** rowdy's own port in a microVM. A `url()` token for it can run any command, so never hand one out. */
-export { HOOKS_PORT } from '../aws/microvm/hooks';
+export { HOOKS_PORT };
 export { describeError, humanize, OUT_OF_REQUESTS, type ErrorDescription } from '../aws/errors';
 /** What a frame's `stream` says: a runtime's `exec` builds its frames with these. */
 export { EXEC_STREAM } from '../proxy/frames';
+
 /** A sandbox's URL, which proxies a request with its headers for a client that can't set them: in a Worker or in Node. */
-export { SandboxUrlImpl } from './internal/url';
+export { SandboxUrlImpl };
+
+/** Where to reach a port in the sandbox, and what to send with each request. */
+export interface SandboxUrl<T extends Date | string = Date> {
+  /** The VM's endpoint, `https://…`. */
+  url: string;
+  /** Send both with every request: `X-aws-proxy-auth`, a token for this port only, and `X-aws-proxy-port`. */
+  headers: Record<string, string>;
+  /** When the token stops working. AWS takes it for about a minute longer, so a clock a little behind is fine. */
+  expiresAt: T;
+  /**
+   * `request` forwarded to `url` with `headers`, for a client that can't set them, like a browser, and the response
+   * streamed back: renewed past its half-life where it has its sandbox, 410 once expired where it hasn't, and 403 for
+   * rowdy's own port, without asking; never the headers in a response.
+   */
+  proxy(request: Request, options?: { signal?: AbortSignal }): Promise<Response>;
+  /**
+   * Its fields as JSON keeps them, `expiresAt` an ISO string, with its sandbox's `name`, `runtime` and `meta` when it came
+   * from one: all `SandboxUrl.fromJSON` needs to make it again, but its runtime's options, like credentials.
+   */
+  toJSON(): Omit<SandboxUrl<string>, 'proxy' | 'toJSON'> & {
+    /** When its headers were made: it renews them past halfway to `expiresAt`. */
+    issuedAt?: string;
+    name?: string;
+    runtime?: string;
+    meta?: Record<string, string>;
+  };
+}
+
+/** A `SandboxUrl` made again. */
+export const SandboxUrl = {
+  /**
+   * A `SandboxUrl` kept as `json`, its `toJSON()`, made again with what `get` gives for the name, runtime and meta kept
+   * with it: its sandbox, or anything with its `url()`, like a host's relay to where its credentials are. It renews its
+   * headers through that past their half-life, and comes back already renewed when they're past it. Kept without a name
+   * and runtime, or with `get` giving nothing, it's made again with nothing to renew through. Never renewed for rowdy's own port,
+   * or none, which is url()'s default and that port: a stash mustn't mint a token that runs any command as root.
+   */
+  fromJSON: async ({
+    json,
+    get,
+  }: {
+    /** What it was kept as: its `toJSON()`. */
+    json: ReturnType<SandboxUrl['toJSON']>;
+    get: (lookup: {
+      name: string;
+      runtime: string;
+      meta?: Record<string, string>;
+    }) => Promise<Pick<Sandbox<string>, 'url'> | undefined>;
+  }): Promise<SandboxUrl> => {
+    const { name, runtime, meta, headers, expiresAt, issuedAt } = json;
+    const sandbox = name && runtime ? await get({ name, runtime, meta }) : undefined;
+    const port = Number(Object.entries(headers).find(([key]) => key.toLowerCase() === 'x-aws-proxy-port')?.[1]);
+    // Without when it was made, at its end.
+    const issued = new Date(issuedAt ?? expiresAt).getTime();
+    const renewAt = issued + (new Date(expiresAt).getTime() - issued) / 2;
+    // What it renews to renews through the same, and is kept as the same sandbox's.
+    return sandbox && !(Date.now() < renewAt) && port > 0 && port !== HOOKS_PORT
+      ? new SandboxUrlImpl({ name, runtime, meta, ...(await sandbox.url(port)).toJSON() }, sandbox)
+      : new SandboxUrlImpl(json, sandbox);
+  },
+};
