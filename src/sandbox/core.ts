@@ -5,7 +5,7 @@
  *
  * @module
  */
-import type { Sandbox } from '.';
+import type { Sandbox, SandboxLookup } from '.';
 import { HOOKS_PORT } from '../aws/microvm/hooks';
 import { SandboxUrlImpl } from './internal/url';
 export { DEFAULTS, SANDBOX_MEMORY, SandboxError } from './internal/compute';
@@ -60,11 +60,7 @@ export const SandboxUrl = {
   }: {
     /** What it was kept as: its `toJSON()`. */
     json: ReturnType<SandboxUrl['toJSON']>;
-    get: (lookup: {
-      name: string;
-      runtime: string;
-      meta?: Record<string, string>;
-    }) => Promise<Pick<Sandbox<string>, 'url'> | undefined>;
+    get: (lookup: SandboxLookup<string>) => Promise<Pick<Sandbox<string>, 'url'> | undefined>;
   }): Promise<SandboxUrl> => {
     const { name, runtime, meta, headers, expiresAt, issuedAt } = json;
     const sandbox = name && runtime ? await get({ name, runtime, meta }) : undefined;
