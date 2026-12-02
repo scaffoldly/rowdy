@@ -316,8 +316,11 @@ describe('shell', () => {
     it('reports a command that cannot start through its exit', async () => {
       const sent = await collect(exec({ cmd: '/nonexistent/rowdy-test-bin' }));
 
-      expect(sent.map(({ stream }) => stream)).toEqual([EXEC_STREAM.LOG, EXEC_STREAM.EXIT]);
-      expect(JSON.parse(sent[1]!.payload).code).toBe(127);
+      expect(sent.map(({ stream }) => stream).filter((stream) => stream !== EXEC_STREAM.TIMING)).toEqual([
+        EXEC_STREAM.LOG,
+        EXEC_STREAM.EXIT,
+      ]);
+      expect(JSON.parse(sent.find(({ stream }) => stream === EXEC_STREAM.EXIT)!.payload).code).toBe(127);
     });
 
     it('carries binary output intact', async () => {
@@ -325,7 +328,9 @@ describe('shell', () => {
       const data = exec({ cmd: process.execPath, args: ['-e', script] });
       const response = await firstValueFrom((await proxy(data)).into());
       const chunks = await lastValueFrom(response.pipe(toArray(), timeout(5000)));
-      const output = Buffer.from(chunks[1]!.data);
+      const output = Buffer.from(
+        chunks.map(({ data }) => Buffer.from(data)).find((data) => data.readUInt8(0) === EXEC_STREAM.STDOUT)!
+      );
 
       expect(output.subarray(8)).toEqual(Buffer.from([0, 255, 10]));
     });

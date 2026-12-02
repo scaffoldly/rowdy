@@ -363,9 +363,10 @@ describe('aws microvm pipeline', () => {
       const response = await exec(url, 'sh', ['-c', 'echo one; sleep 1; echo two']);
       const reader = response.body!.getReader();
       const started = Date.now();
-      const { value } = await reader.read();
+      // Past the timing frames the host sends first.
+      let read = '';
+      while (!read.includes('one')) read += Buffer.from((await reader.read()).value!).toString();
 
-      expect(Buffer.from(value!).toString()).toContain('one');
       expect(Date.now() - started).toBeLessThan(800);
       await reader.cancel();
     });
@@ -492,8 +493,26 @@ describe('aws microvm pipeline', () => {
             spec: { cmd: 'sh', args: ['-c', script], detached },
           }),
         });
-        const { value } = await response.body!.getReader().read();
-        const pid = Number(Buffer.from(value!).subarray(8).toString().trim());
+        // The first stdout frame, past the timing frames the host sends first.
+        const reader = response.body!.getReader();
+        let read = Buffer.alloc(0);
+        let pid = NaN;
+        for (let at = 0; Number.isNaN(pid); ) {
+          if (read.length < at + 8 || read.length < at + 8 + read.readUInt32BE(at + 4)) {
+            read = Buffer.concat([read, Buffer.from((await reader.read()).value!)]);
+          } else {
+            const size = read.readUInt32BE(at + 4);
+            if (read.readUInt8(at) === EXEC_STREAM.STDOUT) {
+              pid = Number(
+                read
+                  .subarray(at + 8, at + 8 + size)
+                  .toString()
+                  .trim()
+              );
+            }
+            at += 8 + size;
+          }
+        }
         controller.abort();
         return pid;
       };

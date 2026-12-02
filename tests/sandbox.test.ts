@@ -2378,6 +2378,8 @@ describe('sandbox', () => {
       const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda' });
       const finished = { cmdId: 'c-3', exitCode: 2, truncated: false };
       const frames = [
+        { stream: EXEC_STREAM.TIMING, payload: Buffer.from('{"spawned":1796182580000,"pid":25}') },
+        { stream: EXEC_STREAM.TIMING, payload: Buffer.from('{"output":1796182590100}') },
         { stream: EXEC_STREAM.STDOUT, payload: Buffer.from('sekrit-out\n') },
         { stream: EXEC_STREAM.STDERR, payload: Buffer.from('sekrit') },
       ];
@@ -2398,6 +2400,9 @@ describe('sandbox', () => {
         'rowdy.command.truncated': false,
         'rowdy.command.stdout.bytes': 11,
         'rowdy.command.stderr.bytes': 6,
+        'rowdy.command.pid': 25,
+        'rowdy.command.spawned.at': '2026-12-02T03:36:20.000Z',
+        'rowdy.command.first_output.ms': 10_100,
         'rowdy.sandbox.name': 'box',
       });
       expect(JSON.stringify(traced)).not.toContain('sekrit');
