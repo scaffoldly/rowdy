@@ -14,6 +14,6 @@ describe('sandbox/core', () => {
     expect(sandbox.HOOKS_PORT).toBe(core.HOOKS_PORT);
     expect(sandbox.DEFAULTS).toBe(core.DEFAULTS);
     expect(sandbox.SandboxUrlImpl).toBe(core.SandboxUrlImpl);
-    expect(sandbox.SandboxUrl.fromJSON).toBe(core.SandboxUrl.fromJSON);
+    expect(sandbox.SandboxUrl.from).toBe(core.SandboxUrl.from);
   });
 });

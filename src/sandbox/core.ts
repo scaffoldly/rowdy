@@ -34,7 +34,7 @@ export interface SandboxUrl<T extends Date | string = Date> {
   proxy(request: Request, options?: { signal?: AbortSignal }): Promise<Response>;
   /**
    * Its fields as JSON keeps them, `expiresAt` an ISO string, with its sandbox's `name`, `runtime` and `meta` when it came
-   * from one: all `SandboxUrl.fromJSON` needs to make it again, but its runtime's options, like credentials.
+   * from one: all `SandboxUrl.from` needs to make it again, but the `get` that finds its sandbox.
    */
   toJSON(): Omit<SandboxUrl<string>, 'proxy' | 'toJSON'> & {
     /** When its headers were made: it renews them past halfway to `expiresAt`. */
@@ -54,7 +54,7 @@ export const SandboxUrl = {
    * and runtime, or with `get` giving nothing, it's made again with nothing to renew through. Never renewed for rowdy's own port,
    * or none, which is url()'s default and that port: a stash mustn't mint a token that runs any command as root.
    */
-  fromJSON: async ({
+  from: async ({
     json,
     get,
   }: {

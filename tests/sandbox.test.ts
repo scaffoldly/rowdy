@@ -1455,7 +1455,7 @@ describe('sandbox', () => {
       });
     });
 
-    describe('SandboxUrl.fromJSON', () => {
+    describe('SandboxUrl.from', () => {
       const STORED = {
         url: 'https://vm.example',
         headers: { 'X-aws-proxy-auth': 't', 'X-aws-proxy-port': '3000' },
@@ -1472,7 +1472,7 @@ describe('sandbox', () => {
         const sandboxGet = jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
         const credentials = jest.fn();
 
-        const url = await SandboxUrl.fromJSON({
+        const url = await SandboxUrl.from({
           json: JSON.parse(JSON.stringify(STORED)),
           get: ({ name, meta }) => Sandbox.get({ name, meta, runtime: 'aws.microvm', credentials }),
         });
@@ -1492,7 +1492,7 @@ describe('sandbox', () => {
       it('rejects as its get does', async () => {
         const get = jest.fn().mockRejectedValue(new SandboxError('Not a sandbox: box'));
 
-        await expect(SandboxUrl.fromJSON({ json: STORED, get })).rejects.toThrow('Not a sandbox: box');
+        await expect(SandboxUrl.from({ json: STORED, get })).rejects.toThrow('Not a sandbox: box');
       });
 
       it.each([
@@ -1501,7 +1501,7 @@ describe('sandbox', () => {
       ])('makes one kept %s again with no sandbox, asking get nothing', async (_, stored) => {
         const get = jest.fn();
 
-        const url = await SandboxUrl.fromJSON({ json: stored, get });
+        const url = await SandboxUrl.from({ json: stored, get });
 
         expect(get).not.toHaveBeenCalled();
         expect(url).toBeInstanceOf(SandboxUrlImpl);
@@ -1521,7 +1521,7 @@ describe('sandbox', () => {
         const fresh = new SandboxUrlImpl({ ...STORED, headers: { 'X-aws-proxy-port': '3000' } });
         const found = sandboxed(jest.fn().mockResolvedValue(fresh));
 
-        const url = await SandboxUrl.fromJSON({ json: { ...STORED, ...times }, get: async () => found });
+        const url = await SandboxUrl.from({ json: { ...STORED, ...times }, get: async () => found });
 
         expect(found.url).toHaveBeenCalledWith(3000);
         expect(url.headers).toEqual(fresh.headers);
@@ -1537,7 +1537,7 @@ describe('sandbox', () => {
         async (_, headers) => {
           const found = sandboxed();
 
-          const url = await SandboxUrl.fromJSON({
+          const url = await SandboxUrl.from({
             json: { ...STORED, headers, expiresAt: new Date(0).toISOString() },
             get: async () => found,
           });

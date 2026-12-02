@@ -429,7 +429,7 @@ describe('SandboxUrlImpl', () => {
     });
   });
 
-  describe("sandbox/core's SandboxUrl.fromJSON, with a relay for a get", () => {
+  describe("sandbox/core's SandboxUrl.from, with a relay for a get", () => {
     const kept = (expiresIn: number, issuedAgo: number) => ({
       ...new SandboxUrlImpl({
         ...target(new Date(Date.now() + expiresIn)),
@@ -451,7 +451,7 @@ describe('SandboxUrlImpl', () => {
     });
 
     it('is made again with nothing to renew through when its get finds nothing', async () => {
-      const url = await SandboxUrl.fromJSON({ json: kept(-1000, 60 * 60_000), get: async () => undefined });
+      const url = await SandboxUrl.from({ json: kept(-1000, 60 * 60_000), get: async () => undefined });
 
       expect(url['sandbox' as keyof typeof url]).toBeUndefined();
       expect((await url.proxy(request())).status).toBe(410);
@@ -461,7 +461,7 @@ describe('SandboxUrlImpl', () => {
       const sandbox = relay();
       const get = jest.fn().mockResolvedValue(sandbox);
 
-      await SandboxUrl.fromJSON({ json: kept(40 * 60_000, 20 * 60_000), get });
+      await SandboxUrl.from({ json: kept(40 * 60_000, 20 * 60_000), get });
 
       expect(get).toHaveBeenCalledWith({ name: 'box', runtime: 'local.firecracker', meta: { sub: 'github:1' } });
       expect(sandbox.url).not.toHaveBeenCalled();
@@ -470,7 +470,7 @@ describe('SandboxUrlImpl', () => {
     it('comes back renewed through it when past its half-life, and renews through it again', async () => {
       const sandbox = relay();
 
-      const url = await SandboxUrl.fromJSON({ json: kept(20 * 60_000, 40 * 60_000), get: async () => sandbox });
+      const url = await SandboxUrl.from({ json: kept(20 * 60_000, 40 * 60_000), get: async () => sandbox });
 
       expect(sandbox.url).toHaveBeenCalledWith(3000);
       expect(url.headers['X-aws-proxy-auth']).toBe('relayed-token');
@@ -480,7 +480,7 @@ describe('SandboxUrlImpl', () => {
 
     it("renews through it inside proxy, once past its half-life, with the relay's headers", async () => {
       const sandbox = relay();
-      const url = await SandboxUrl.fromJSON({ json: kept(40 * 60_000, 20 * 60_000), get: async () => sandbox });
+      const url = await SandboxUrl.from({ json: kept(40 * 60_000, 20 * 60_000), get: async () => sandbox });
       Object.assign(url, { issuedAt: new Date(Date.now() - 50 * 60_000) });
 
       await url.proxy(request());

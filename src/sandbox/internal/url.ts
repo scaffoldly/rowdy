@@ -27,7 +27,7 @@ const TEXT = { 'content-type': 'text/plain; charset=utf-8' };
  * A sandbox's URL for one port: its endpoint, the headers that let a request through, and when they stop working. Its
  * fields are its only own enumerable properties, so JSON keeps them and nothing else: its sandbox's name and runtime
  * among them, never the sandbox. Given its sandbox, as `url()` gives it, it renews its headers past their half-life.
- * `new SandboxUrlImpl(JSON.parse(stored))` makes it again with no sandbox to ask, and `SandboxUrl.fromJSON` with it.
+ * `new SandboxUrlImpl(JSON.parse(stored))` makes it again with no sandbox to ask, and `SandboxUrl.from` with it.
  */
 export class SandboxUrlImpl implements SandboxUrl {
   url: string;
@@ -62,7 +62,7 @@ export class SandboxUrlImpl implements SandboxUrl {
     this.url = url;
     this.headers = { ...headers };
     this.expiresAt = new Date(expiresAt);
-    // Which sandbox it's for, kept with it, for `SandboxUrl.fromJSON` to find it again by.
+    // Which sandbox it's for, kept with it, for `SandboxUrl.from` to find it again by.
     if (sandbox?.name ?? name) this.name = sandbox?.name ?? name;
     if (sandbox?.runtime ?? runtime) this.runtime = sandbox?.runtime ?? runtime;
     if (sandbox?.meta ?? meta) this.meta = { ...(sandbox?.meta ?? meta) };
