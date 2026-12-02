@@ -2374,6 +2374,35 @@ describe('sandbox', () => {
       expect(traced).not.toHaveProperty(['process.command']);
     });
 
+    it("spans a detached command's wait: how it ended and how much it wrote, never what", async () => {
+      const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda' });
+      const finished = { cmdId: 'c-3', exitCode: 2, truncated: false };
+      const frames = [
+        { stream: EXEC_STREAM.STDOUT, payload: Buffer.from('sekrit-out\n') },
+        { stream: EXEC_STREAM.STDERR, payload: Buffer.from('sekrit') },
+      ];
+      jest.spyOn(sandbox['compute'], 'exec').mockResolvedValue({
+        ...finished,
+        exitCode: undefined,
+        frames: toAsyncIterable(from(frames)),
+        wait: async () => finished,
+      } as unknown as Exec);
+
+      const command = await sandbox.runCommand({ cmd: 'tunneld', detached: true });
+      await expect(command.wait()).resolves.toMatchObject({ exitCode: 2 });
+
+      const traced = await attributes('SandboxImpl.waitCommand');
+      expect(traced).toMatchObject({
+        'rowdy.command.id': 'c-3',
+        'process.exit.code': 2,
+        'rowdy.command.truncated': false,
+        'rowdy.command.stdout.bytes': 11,
+        'rowdy.command.stderr.bytes': 6,
+        'rowdy.sandbox.name': 'box',
+      });
+      expect(JSON.stringify(traced)).not.toContain('sekrit');
+    });
+
     it("says a params command's program and where it runs", async () => {
       const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda' });
       const exec = { cmdId: 'c-2', exitCode: 0, truncated: false, stdout: async () => '', stderr: async () => '' };
