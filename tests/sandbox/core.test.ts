@@ -13,5 +13,7 @@ describe('sandbox/core', () => {
   it('is exported by sandbox too', () => {
     expect(sandbox.HOOKS_PORT).toBe(core.HOOKS_PORT);
     expect(sandbox.DEFAULTS).toBe(core.DEFAULTS);
+    expect(sandbox.proxy).toBe(core.proxy);
+    expect(typeof core.proxy).toBe('function');
   });
 });
