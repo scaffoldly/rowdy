@@ -3,11 +3,11 @@ import type { AddressInfo } from 'net';
 import { gzipSync } from 'zlib';
 import { trace } from '@opentelemetry/api';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { proxy } from '@scaffoldly/rowdy/sandbox/core';
+import { SandboxUrlImpl } from '@scaffoldly/rowdy/sandbox/core';
 
 const TOKEN = 'sekrit-token';
 
-describe('proxy', () => {
+describe('SandboxUrlImpl', () => {
   type Seen = { method?: string; url?: string; headers: IncomingMessage['headers']; body: string };
   let server: Server;
   let origin: string;
@@ -46,7 +46,9 @@ describe('proxy', () => {
 
   describe('a request', () => {
     it('keeps its method, path, query and body, and adds the target headers', async () => {
-      const response = await proxy(request('/a/b?c=1&d=2', { method: 'POST', body: 'hello' }), target());
+      const response = await new SandboxUrlImpl(target()).proxy(
+        request('/a/b?c=1&d=2', { method: 'POST', body: 'hello' })
+      );
 
       expect(response.status).toBe(200);
       expect(await response.text()).toBe('ok');
@@ -55,11 +57,10 @@ describe('proxy', () => {
     });
 
     it("never lets a client's own proxy headers stand in for the target's", async () => {
-      await proxy(
+      await new SandboxUrlImpl(target()).proxy(
         request('/', {
           headers: { 'X-AWS-PROXY-AUTH': 'forged', 'x-aws-proxy-port': '32768', 'x-aws-proxy-other': 'x' },
-        }),
-        target()
+        })
       );
 
       expect(seen[0]!.headers).toMatchObject({ 'x-aws-proxy-auth': TOKEN, 'x-aws-proxy-port': '3000' });
@@ -67,7 +68,7 @@ describe('proxy', () => {
     });
 
     it("drops one connection's headers, those its Connection names too, and says where it came from", async () => {
-      await proxy(
+      await new SandboxUrlImpl(target()).proxy(
         request('/', {
           headers: {
             'keep-alive': 'timeout=5',
@@ -76,8 +77,7 @@ describe('proxy', () => {
             connection: 'x-private',
             'x-app': 'kept',
           },
-        }),
-        target()
+        })
       );
 
       const { headers } = seen[0]!;
@@ -91,7 +91,7 @@ describe('proxy', () => {
     });
 
     it.each(['GET', 'HEAD'])('sends no body with %s', async (method) => {
-      await proxy(request('/', { method }), target());
+      await new SandboxUrlImpl(target()).proxy(request('/', { method }));
 
       expect(seen[0]!.body).toBe('');
     });
@@ -105,7 +105,9 @@ describe('proxy', () => {
         },
       });
 
-      await proxy(request('/', { method: 'PUT', body: stream, duplex: 'half' } as RequestInit), target());
+      await new SandboxUrlImpl(target()).proxy(
+        request('/', { method: 'PUT', body: stream, duplex: 'half' } as RequestInit)
+      );
 
       expect(seen[0]!.body).toBe('one,two');
     });
@@ -118,7 +120,7 @@ describe('proxy', () => {
         res.end('{"a":1}');
       };
 
-      const response = await proxy(request(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(request());
 
       expect(response.status).toBe(201);
       expect(response.statusText).toBe('Made');
@@ -138,7 +140,7 @@ describe('proxy', () => {
         res.end('ok');
       };
 
-      const response = await proxy(request(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(request());
 
       const all = JSON.stringify([...response.headers]);
       expect(all).not.toContain(TOKEN);
@@ -155,7 +157,7 @@ describe('proxy', () => {
         finish = () => res.end('last');
       };
 
-      const response = await proxy(request(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(request());
       const reader = response.body!.getReader();
       const { value } = await reader.read();
 
@@ -173,7 +175,7 @@ describe('proxy', () => {
         res.end(gzipSync('unzipped'));
       };
 
-      const response = await proxy(request(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(request());
 
       expect(response.headers.get('content-encoding')).toBeNull();
       expect(await response.text()).toBe('unzipped');
@@ -191,7 +193,7 @@ describe('proxy', () => {
         res.end();
       };
 
-      const response = await proxy(request(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(request());
 
       expect(response.status).toBe(302);
       expect(response.headers.get('location')).toBe(expected);
@@ -206,7 +208,7 @@ describe('proxy', () => {
       ['now', new Date()],
       ['an invalid date', 'not a date'],
     ])('is 410 for %s, asking nothing upstream', async (_, expiresAt) => {
-      const response = await proxy(request(), target(expiresAt));
+      const response = await new SandboxUrlImpl(target(expiresAt)).proxy(request());
 
       expect(response.status).toBe(410);
       expect(await response.text()).toContain('expired');
@@ -214,7 +216,7 @@ describe('proxy', () => {
     });
 
     it('is forwarded with an ISO string still ahead', async () => {
-      const response = await proxy(request(), target(new Date(Date.now() + 60_000).toISOString()));
+      const response = await new SandboxUrlImpl(target(new Date(Date.now() + 60_000).toISOString())).proxy(request());
 
       expect(response.status).toBe(200);
     });
@@ -226,7 +228,7 @@ describe('proxy', () => {
       ['32768, however it is cased', { 'x-aws-proxy-auth': TOKEN, 'X-AWS-PROXY-PORT': '32768' }],
       ["no port, which is url()'s default, rowdy's own", { 'X-aws-proxy-auth': TOKEN }],
     ])('is refused for %s, asking nothing upstream', async (_, headers) => {
-      const response = await proxy(request(), { ...target(), headers });
+      const response = await new SandboxUrlImpl({ ...target(), headers }).proxy(request());
 
       expect(response.status).toBe(403);
       expect(await response.text()).not.toContain(TOKEN);
@@ -234,10 +236,132 @@ describe('proxy', () => {
     });
 
     it("isn't refused for a client asking for it in its own headers", async () => {
-      const response = await proxy(request('/', { headers: { 'x-aws-proxy-port': '32768' } }), target());
+      const response = await new SandboxUrlImpl(target()).proxy(
+        request('/', { headers: { 'x-aws-proxy-port': '32768' } })
+      );
 
       expect(response.status).toBe(200);
       expect(seen[0]!.headers['x-aws-proxy-port']).toBe('3000');
+    });
+  });
+
+  describe('kept as JSON', () => {
+    it('is its fields alone, and made again from them', async () => {
+      const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
+      const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl(target(), sandbox)));
+
+      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'meta', 'name', 'runtime', 'url']);
+      expect(typeof kept.expiresAt).toBe('string');
+      const again = new SandboxUrlImpl(kept);
+      expect(again.expiresAt).toBeInstanceOf(Date);
+      expect((await again.proxy(request())).status).toBe(200);
+    });
+  });
+
+  describe('toJSON', () => {
+    it('is its fields, expiresAt an ISO string, and no name or runtime without a sandbox', () => {
+      const at = new Date(Date.now() + 60_000);
+
+      expect(new SandboxUrlImpl(target(at)).toJSON()).toEqual({
+        url: origin,
+        headers: { 'X-aws-proxy-auth': TOKEN, 'X-aws-proxy-port': '3000' },
+        expiresAt: at.toISOString(),
+      });
+    });
+
+    it('is what JSON.stringify gives', () => {
+      const url = new SandboxUrlImpl(target(), {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn(),
+      });
+
+      expect(JSON.parse(JSON.stringify(url))).toEqual(url.toJSON());
+    });
+  });
+
+  describe('its sandbox, kept by name', () => {
+    it("keeps its sandbox's name and runtime as JSON, never the sandbox, and again once made from JSON", () => {
+      const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
+
+      const kept = JSON.parse(JSON.stringify(new SandboxUrlImpl(target(), sandbox)));
+      const again = JSON.parse(JSON.stringify(new SandboxUrlImpl(kept)));
+
+      expect(Object.keys(kept).sort()).toEqual(['expiresAt', 'headers', 'meta', 'name', 'runtime', 'url']);
+      expect(again).toEqual(kept);
+    });
+  });
+
+  describe('expired, with its sandbox', () => {
+    const renewed = () => ({
+      url: origin,
+      headers: { 'X-aws-proxy-auth': 'renewed-token', 'X-aws-proxy-port': '3000' },
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    it('renews its headers from its sandbox, for its port, and forwards with them', async () => {
+      const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn().mockResolvedValue(renewed()),
+      };
+      const url = new SandboxUrlImpl(target(new Date(0)), sandbox);
+
+      const response = await url.proxy(request());
+
+      expect(response.status).toBe(200);
+      expect(sandbox.url).toHaveBeenCalledWith(3000, expect.objectContaining({}));
+      expect(seen[0]!.headers['x-aws-proxy-auth']).toBe('renewed-token');
+      expect(url.headers['X-aws-proxy-auth']).toBe('renewed-token');
+      expect(url.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it('renews once for requests that find it expired at once, and not again while it lasts', async () => {
+      const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn().mockResolvedValue(renewed()),
+      };
+      const url = new SandboxUrlImpl(target(new Date(0)), sandbox);
+
+      const responses = await Promise.all([url.proxy(request()), url.proxy(request()), url.proxy(request())]);
+      await url.proxy(request());
+
+      expect(responses.map(({ status }) => status)).toEqual([200, 200, 200]);
+      expect(sandbox.url).toHaveBeenCalledTimes(1);
+      expect(seen).toHaveLength(4);
+    });
+
+    it("is 502 when it can't be renewed, saying nothing of why, and tries again on the next request", async () => {
+      const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest
+          .fn()
+          .mockRejectedValueOnce(new Error(`denied for ${TOKEN}`))
+          .mockResolvedValueOnce(renewed()),
+      };
+      const url = new SandboxUrlImpl(target(new Date(0)), sandbox);
+
+      const failed = await url.proxy(request());
+
+      expect(failed.status).toBe(502);
+      expect(await failed.text()).not.toContain(TOKEN);
+      expect(seen).toEqual([]);
+      expect((await url.proxy(request())).status).toBe(200);
+      expect(sandbox.url).toHaveBeenCalledTimes(2);
+    });
+
+    it("refuses rowdy's own port before renewing anything", async () => {
+      const sandbox = { name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url: jest.fn() };
+      const url = new SandboxUrlImpl({ ...target(new Date(0)), headers: { 'X-aws-proxy-port': '32768' } }, sandbox);
+
+      expect((await url.proxy(request())).status).toBe(403);
+      expect(sandbox.url).not.toHaveBeenCalled();
     });
   });
 
@@ -249,7 +373,7 @@ describe('proxy', () => {
       server = createServer();
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
 
-      const response = await proxy(request(), closed);
+      const response = await new SandboxUrlImpl(closed).proxy(request());
 
       expect(response.status).toBe(502);
       expect(await response.text()).not.toContain(TOKEN);
@@ -259,7 +383,7 @@ describe('proxy', () => {
       handle = () => undefined;
       const controller = new AbortController();
 
-      const response = proxy(request(), target(), { signal: controller.signal });
+      const response = new SandboxUrlImpl(target()).proxy(request(), { signal: controller.signal });
       setTimeout(() => controller.abort(new Error('stop')), 50);
 
       await expect(response).rejects.toThrow('stop');
@@ -271,7 +395,7 @@ describe('proxy', () => {
       request('/socket', { headers: { upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': 'k' } });
 
     it("is 501 in Node, whose fetch can't upgrade, asking nothing upstream", async () => {
-      const response = await proxy(upgrade(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(upgrade());
 
       expect(response.status).toBe(501);
       expect(seen).toEqual([]);
@@ -282,7 +406,7 @@ describe('proxy', () => {
       const switched = { status: 101, webSocket: {} };
       const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue(switched as unknown as Response);
 
-      const response = await proxy(upgrade(), target());
+      const response = await new SandboxUrlImpl(target()).proxy(upgrade());
 
       expect(response).toBe(switched);
       const [url, init] = fetch.mock.calls[0]!;
@@ -303,9 +427,9 @@ describe('proxy', () => {
     beforeEach(() => spans.reset());
 
     it("is on the host's global tracer, saying the method, port and status, never the token", async () => {
-      await proxy(request('/?token=no', { method: 'POST', body: 'x' }), target());
+      await new SandboxUrlImpl(target()).proxy(request('/?token=no', { method: 'POST', body: 'x' }));
 
-      const span = spans.getFinishedSpans().find(({ name }) => name === 'proxy');
+      const span = spans.getFinishedSpans().find(({ name }) => name === 'SandboxUrlImpl.proxy');
       expect(span?.attributes).toMatchObject({
         'rowdy.proxy.method': 'POST',
         'url.port': 3000,
@@ -316,10 +440,26 @@ describe('proxy', () => {
       );
     });
 
-    it('says why it refused, as a status', async () => {
-      await proxy(request(), target(new Date(0)));
+    it('says it renewed its headers', async () => {
+      const sandbox = {
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+        url: jest.fn().mockResolvedValue({ ...target(), expiresAt: new Date(Date.now() + 60_000) }),
+      };
 
-      expect(spans.getFinishedSpans().find(({ name }) => name === 'proxy')?.attributes).toMatchObject({
+      await new SandboxUrlImpl(target(new Date(0)), sandbox).proxy(request());
+
+      expect(spans.getFinishedSpans().find(({ name }) => name === 'SandboxUrlImpl.proxy')?.attributes).toMatchObject({
+        'rowdy.proxy.renewed': true,
+        'rowdy.proxy.status': 200,
+      });
+    });
+
+    it('says why it refused, as a status', async () => {
+      await new SandboxUrlImpl(target(new Date(0))).proxy(request());
+
+      expect(spans.getFinishedSpans().find(({ name }) => name === 'SandboxUrlImpl.proxy')?.attributes).toMatchObject({
         'rowdy.proxy.status': 410,
       });
     });
@@ -327,12 +467,12 @@ describe('proxy', () => {
     it('records an abort as its error', async () => {
       handle = () => undefined;
       const controller = new AbortController();
-      const response = proxy(request(), target(), { signal: controller.signal });
+      const response = new SandboxUrlImpl(target()).proxy(request(), { signal: controller.signal });
       setTimeout(() => controller.abort(new Error('stop')), 50);
 
       await expect(response).rejects.toThrow('stop');
 
-      expect(spans.getFinishedSpans().find(({ name }) => name === 'proxy')?.status.code).toBe(2);
+      expect(spans.getFinishedSpans().find(({ name }) => name === 'SandboxUrlImpl.proxy')?.status.code).toBe(2);
     });
   });
 });

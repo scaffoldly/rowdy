@@ -4,6 +4,7 @@ import type { CdkInstrumentationOptions, CdkOptions } from '../log';
 import type { ByName, SANDBOX_MEMORY, WithRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
+import { SandboxUrlImpl } from './internal/url';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
 import { createNoopLogger, type LoggerProvider } from '@opentelemetry/api-logs';
 
@@ -237,13 +238,27 @@ export interface UrlOptions {
 }
 
 /** Where to reach a port in the sandbox, and what to send with each request. */
-export interface SandboxUrl {
+export interface SandboxUrl<T extends Date | string = Date> {
   /** The VM's endpoint, `https://…`. */
   url: string;
   /** Send both with every request: `X-aws-proxy-auth`, a token for this port only, and `X-aws-proxy-port`. */
   headers: Record<string, string>;
   /** When the token stops working. AWS takes it for about a minute longer, so a clock a little behind is fine. */
-  expiresAt: Date;
+  expiresAt: T;
+  /**
+   * `request` forwarded to `url` with `headers`, for a client that can't set them, like a browser, and the response
+   * streamed back. 410 once expired and 403 for rowdy's own port, without asking; never the headers in a response.
+   */
+  proxy(request: Request, options?: { signal?: AbortSignal }): Promise<Response>;
+  /**
+   * Its fields as JSON keeps them, `expiresAt` an ISO string, with its sandbox's `name`, `runtime` and `meta` when it came
+   * from one: all `SandboxUrl.fromJSON` needs to make it again, but its runtime's options, like credentials.
+   */
+  toJSON(): Omit<SandboxUrl<string>, 'proxy' | 'toJSON'> & {
+    name?: string;
+    runtime?: string;
+    meta?: Record<string, string>;
+  };
 }
 
 export type Command = Omit<Exec, 'frames'>;
@@ -361,4 +376,28 @@ export const Sandbox: SandboxFactory<Runtimes> = {
   get: (lookup) => SandboxImpl.get(lookup),
   list: (options) => SandboxImpl.list(options),
   delete: (lookup) => SandboxImpl.delete(lookup),
+};
+
+/** A `SandboxUrl` made again. */
+export const SandboxUrl = {
+  /**
+   * A `SandboxUrl` kept as JSON, its `toJSON()`, made again with its sandbox, found by the name, runtime and meta kept
+   * with it, so it renews its headers once they expire. `options` are its runtime's, as `Runtimes` has them, like its
+   * credentials: the one thing JSON doesn't keep. One kept
+   * without its sandbox's name and runtime, or for a runtime of a host's own, is made again without one, and can't
+   * renew.
+   */
+  fromJSON: async <N extends Runtime = Runtime>(
+    json: ReturnType<SandboxUrl['toJSON']>,
+    options?: Runtimes[N]
+  ): Promise<SandboxUrl> => {
+    const { name, runtime, meta } = json;
+    // Only rowdy's own runtimes are found by name: one of a host's own is the host's to find.
+    return new SandboxUrlImpl(
+      json,
+      name && (runtime === 'aws.microvm' || runtime === 'aws.lambda')
+        ? await SandboxImpl.get({ ...options, name, runtime, meta })
+        : undefined
+    );
+  },
 };
