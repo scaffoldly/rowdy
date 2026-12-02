@@ -320,7 +320,7 @@ describe('shell', () => {
         EXEC_STREAM.LOG,
         EXEC_STREAM.EXIT,
       ]);
-      expect(JSON.parse(sent[1]!.payload).code).toBe(127);
+      expect(JSON.parse(sent.find(({ stream }) => stream === EXEC_STREAM.EXIT)!.payload).code).toBe(127);
     });
 
     it('carries binary output intact', async () => {
