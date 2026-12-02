@@ -4,6 +4,7 @@ import type { CdkInstrumentationOptions, CdkOptions } from '../log';
 import type { ByName, SANDBOX_MEMORY, WithRuntime } from './internal/compute';
 import type { AwsCredentials } from '../aws/credentials';
 import { SandboxImpl } from './internal/sandbox';
+import type { SandboxUrl } from './core';
 import { CdkInstrumentation as RowdyInstrumentation } from '../log';
 import { createNoopLogger, type LoggerProvider } from '@opentelemetry/api-logs';
 
@@ -234,16 +235,6 @@ export interface UrlOptions {
    */
   expiresIn?: number;
   signal?: AbortSignal;
-}
-
-/** Where to reach a port in the sandbox, and what to send with each request. */
-export interface SandboxUrl {
-  /** The VM's endpoint, `https://…`. */
-  url: string;
-  /** Send both with every request: `X-aws-proxy-auth`, a token for this port only, and `X-aws-proxy-port`. */
-  headers: Record<string, string>;
-  /** When the token stops working. AWS takes it for about a minute longer, so a clock a little behind is fine. */
-  expiresAt: Date;
 }
 
 export type Command = Omit<Exec, 'frames'>;

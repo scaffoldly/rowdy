@@ -37,6 +37,8 @@ import { CmdId, execOf, toAsyncIterable } from '../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import { S3Client } from '@aws-sdk/client-s3';
 import { SandboxError } from '../src/sandbox/internal/compute';
+import { SandboxUrlImpl } from '../src/sandbox/internal/url';
+import { SandboxUrl } from '../src/sandbox';
 import { EXEC_STREAM, execFrame } from '../src/proxy/shell';
 import { computeHash, SandboxImpl } from '../src/sandbox/internal/sandbox';
 
@@ -1427,6 +1429,123 @@ describe('sandbox', () => {
       const sandbox = await Sandbox.create({ runtime: 'aws.lambda' });
 
       await expect(sandbox.url(8080)).rejects.toThrow(new SandboxError('url is not implemented on runtime aws.lambda'));
+    });
+
+    it('gives a URL that proxies, renews through this sandbox, and keeps as its fields alone', async () => {
+      microvm();
+      jest.spyOn(MicrovmCompute.prototype, 'url').mockResolvedValue({
+        url: 'https://vm.example',
+        headers: { 'X-aws-proxy-port': '3000' },
+        expiresAt: new Date(0),
+      });
+      const sandbox = await Sandbox.create();
+
+      const url = await sandbox.url(3000);
+
+      expect(url).toBeInstanceOf(SandboxUrlImpl);
+      expect(url['sandbox' as keyof typeof url]).toBe(sandbox);
+      expect(JSON.parse(JSON.stringify(url))).toEqual({
+        url: 'https://vm.example',
+        headers: { 'X-aws-proxy-port': '3000' },
+        expiresAt: new Date(0).toISOString(),
+        name: sandbox.name,
+        runtime: 'aws.microvm',
+        meta: sandbox.meta,
+        issuedAt: expect.any(String),
+      });
+    });
+
+    describe('SandboxUrl.from', () => {
+      const STORED = {
+        url: 'https://vm.example',
+        headers: { 'X-aws-proxy-auth': 't', 'X-aws-proxy-port': '3000' },
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        issuedAt: new Date(Date.now() - 1000).toISOString(),
+        name: 'box',
+        runtime: 'aws.microvm',
+        meta: { sub: 'github:1' },
+      };
+      const sandboxed = (url = jest.fn()) => ({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' }, url });
+
+      it('makes a kept URL again with what get finds by the name, runtime and meta it kept: Sandbox.get, here', async () => {
+        const found = sandboxed();
+        const sandboxGet = jest.spyOn(SandboxImpl, 'get').mockResolvedValue(found as unknown as SandboxImpl);
+        const credentials = jest.fn();
+
+        const url = await SandboxUrl.from({
+          json: JSON.parse(JSON.stringify(STORED)),
+          get: ({ name, meta }) => Sandbox.get({ name, meta, runtime: 'aws.microvm', credentials }),
+        });
+
+        expect(sandboxGet).toHaveBeenCalledWith({
+          name: 'box',
+          meta: { sub: 'github:1' },
+          runtime: 'aws.microvm',
+          credentials,
+        });
+        expect(url).toBeInstanceOf(SandboxUrlImpl);
+        expect(url['sandbox' as keyof typeof url]).toBe(found);
+        expect(found.url).not.toHaveBeenCalled();
+        expect(url.toJSON()).toEqual(STORED);
+      });
+
+      it('rejects as its get does', async () => {
+        const get = jest.fn().mockRejectedValue(new SandboxError('Not a sandbox: box'));
+
+        await expect(SandboxUrl.from({ json: STORED, get })).rejects.toThrow('Not a sandbox: box');
+      });
+
+      it.each([
+        ['without its name', { ...STORED, name: undefined }],
+        ['without its runtime', { ...STORED, runtime: undefined }],
+      ])('makes one kept %s again with no sandbox, asking get nothing', async (_, stored) => {
+        const get = jest.fn();
+
+        const url = await SandboxUrl.from({ json: stored, get });
+
+        expect(get).not.toHaveBeenCalled();
+        expect(url).toBeInstanceOf(SandboxUrlImpl);
+        expect(url['sandbox' as keyof typeof url]).toBeUndefined();
+      });
+
+      it.each([
+        [
+          'past its half-life, still before it expires',
+          {
+            issuedAt: new Date(Date.now() - 40 * 60_000).toISOString(),
+            expiresAt: new Date(Date.now() + 20 * 60_000).toISOString(),
+          },
+        ],
+        ['expired', { expiresAt: new Date(0).toISOString() }],
+      ])('renews one kept %s right away, for its port, through what get found', async (_, times) => {
+        const fresh = new SandboxUrlImpl({ ...STORED, headers: { 'X-aws-proxy-port': '3000' } });
+        const found = sandboxed(jest.fn().mockResolvedValue(fresh));
+
+        const url = await SandboxUrl.from({ json: { ...STORED, ...times }, get: async () => found });
+
+        expect(found.url).toHaveBeenCalledWith(3000);
+        expect(url.headers).toEqual(fresh.headers);
+        expect(url['sandbox' as keyof typeof url]).toBe(found);
+        expect(url.toJSON()).toMatchObject({ name: 'box', runtime: 'aws.microvm', meta: { sub: 'github:1' } });
+      });
+
+      it.each([
+        ["rowdy's own port", { 'X-aws-proxy-auth': 't', 'X-aws-proxy-port': '32768' }],
+        ["no port, which is url()'s default, rowdy's own", { 'X-aws-proxy-auth': 't' }],
+      ])(
+        'never renews one kept expired for %s, which would mint a token that runs any command as root',
+        async (_, headers) => {
+          const found = sandboxed();
+
+          const url = await SandboxUrl.from({
+            json: { ...STORED, headers, expiresAt: new Date(0).toISOString() },
+            get: async () => found,
+          });
+
+          expect(found.url).not.toHaveBeenCalled();
+          expect(url).toBeInstanceOf(SandboxUrlImpl);
+        }
+      );
     });
 
     it('asks for a 60 minute token unless told otherwise', async () => {

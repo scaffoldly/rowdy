@@ -65,6 +65,7 @@ import { SandboxEnvironment } from './environment';
 import { Attributes, maskUrl, Redact, Trace } from '../../log';
 import { ATTR_CONTAINER_IMAGE_NAME, ATTR_FILE_PATH, ATTR_FILE_SIZE, ATTR_URL_FULL, ATTR_URL_PORT } from './semconv';
 import { humanize } from '../../aws/errors';
+import { SandboxUrlImpl } from './url';
 import { LambdaRuntime } from '../../aws/lambda/compute';
 import { MicrovmRuntime } from '../../aws/microvm/compute';
 import { EXEC_STREAM } from '../../proxy/frames';
@@ -716,9 +717,13 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     const signal = options?.signal
       ? AbortSignal.any([options.signal, this.environment.signal])
       : this.environment.signal;
-    return this.compute.url(port, options?.expiresIn ?? 60, signal).catch((error) => {
-      throw humanize(error);
-    });
+    return this.compute.url(port, options?.expiresIn ?? 60, signal).then(
+      // Its sandbox, to renew it past its half-life.
+      (url) => new SandboxUrlImpl(url, this),
+      (error) => {
+        throw humanize(error);
+      }
+    );
   }
 
   @Attributes({
