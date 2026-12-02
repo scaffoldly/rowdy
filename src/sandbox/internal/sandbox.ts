@@ -98,8 +98,11 @@ const RUNTIMES: Record<Runtime, ISandboxRuntime<string, object>> = {
 
 /** What a sandbox's runtime is handed: its environment, and what its runtime gets of it. */
 type Prepared = { environment: SandboxEnvironment; context: RuntimeContext<object> };
-/** What a command wrote, in bytes, to each of stdout and stderr. */
-type OutputBytes = { stdout: number; stderr: number };
+/**
+ * What a command wrote, in bytes, to each of stdout and stderr, and, from a host that says, when it was spawned, with its
+ * pid, and first wrote, in milliseconds since the epoch by the host's clock.
+ */
+type OutputBytes = { stdout: number; stderr: number; spawned?: number; pid?: number; output?: number };
 
 @Trace
 export class SandboxImpl<R extends string = string> implements Sandbox<R> {
@@ -523,7 +526,9 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
               from(exec.frames).pipe(
                 written,
                 reduce(
-                  (bytes, { stream, payload }) => ({
+                  (bytes: OutputBytes, { stream, payload }) => ({
+                    ...bytes,
+                    ...(stream === EXEC_STREAM.TIMING && JSON.parse(payload.toString())),
                     stdout: bytes.stdout + (stream === EXEC_STREAM.STDOUT ? payload.length : 0),
                     stderr: bytes.stderr + (stream === EXEC_STREAM.STDERR ? payload.length : 0),
                   }),
@@ -598,6 +603,11 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       'rowdy.command.truncated': truncated,
       'rowdy.command.stdout.bytes': bytes?.stdout,
       'rowdy.command.stderr.bytes': bytes?.stderr,
+      'rowdy.command.pid': bytes?.pid,
+      // By the host's clock, beside the command's own log.
+      'rowdy.command.spawned.at': bytes?.spawned === undefined ? undefined : new Date(bytes.spawned).toISOString(),
+      'rowdy.command.first_output.ms':
+        bytes?.spawned === undefined || bytes.output === undefined ? undefined : bytes.output - bytes.spawned,
     }),
   })
   private async waitCommand(

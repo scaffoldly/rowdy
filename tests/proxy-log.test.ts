@@ -11,22 +11,38 @@ describe('exec log', () => {
   let write: jest.SpiedFunction<typeof process.stdout.write>;
   let flush: () => void;
 
-  const start = (): {
+  const start = (
+    spawned: { pid?: number; startedAt?: number } = {}
+  ): {
     stdout: PassThrough;
     stderr: PassThrough;
     exit: Subject<ShellExit>;
     chunks: unknown[];
+    timings: object[];
     ended: jest.Mock;
   } => {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const exit = new Subject<ShellExit>();
-    const shell = Object.assign(exit, { fds: { stdout, stderr } }) as unknown as ShellResponse;
+    const shell = Object.assign(exit, {
+      fds: { stdout, stderr },
+      startedAt: performance.now(),
+      ...spawned,
+    }) as unknown as ShellResponse;
     const chunks: unknown[] = [];
+    const timings: object[] = [];
     const ended = jest.fn();
-    const response = { next: (chunk: unknown) => chunks.push(chunk), complete: ended, error: () => {} };
+    // Timing frames apart from the command's: they're the host's.
+    const response = {
+      next: (chunk: { data: Buffer }) =>
+        chunk.data.readUInt8(0) === EXEC_STREAM.TIMING
+          ? timings.push(JSON.parse(chunk.data.subarray(8).toString()))
+          : chunks.push(chunk),
+      complete: ended,
+      error: () => {},
+    };
     ShellProxy.prototype['multiplex'].call({}, 'cmd-1', shell, response as never);
-    return { stdout, stderr, exit, chunks, ended };
+    return { stdout, stderr, exit, chunks, timings, ended };
   };
 
   const decoded = (stream: number): string =>
@@ -75,6 +91,21 @@ describe('exec log', () => {
 
     flush();
     expect(ended).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the caller when the command was spawned, with its pid, then when it first wrote, and logs neither', () => {
+    const before = Date.now();
+    const { stdout, stderr, timings } = start({ pid: 25, startedAt: performance.now() });
+
+    expect(timings).toEqual([{ spawned: expect.any(Number), pid: 25 }]);
+    stdout.emit('data', Buffer.from('out'));
+    stderr.emit('data', Buffer.from('err'));
+
+    expect(timings).toEqual([{ spawned: expect.any(Number), pid: 25 }, { output: expect.any(Number) }]);
+    const [{ spawned }, { output }] = timings as [{ spawned: number }, { output: number }];
+    expect(spawned).toBeGreaterThanOrEqual(before - 1);
+    expect(output).toBeGreaterThanOrEqual(spawned);
+    expect(lines.map(({ stream }) => stream)).not.toContain(EXEC_STREAM.TIMING);
   });
 
   it('still sends every frame to the response', () => {

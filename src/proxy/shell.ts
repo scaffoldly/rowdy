@@ -195,8 +195,25 @@ export class ShellProxy<P extends Pipeline> extends Proxy<P, ShellResponse> {
       if (stream !== EXEC_STREAM.EXIT && logged >= EXEC_LOG.limit) line(stream, Buffer.alloc(0), true);
     };
 
-    shell.fds.stdout.on('data', (chunk: Buffer) => send(EXEC_STREAM.STDOUT, chunk));
-    shell.fds.stderr.on('data', (chunk: Buffer) => send(EXEC_STREAM.STDERR, chunk));
+    // When it was spawned, then when it first wrote, to the caller only: they're the host's, not the command's output.
+    const spawned = Buffer.from(
+      JSON.stringify({ spawned: Math.round(Date.now() - (performance.now() - shell.startedAt)), pid: shell.pid })
+    );
+    response.next(new Chunk(execFrame(EXEC_STREAM.TIMING, spawned), spawned.length));
+    let wrote = false;
+    for (const [fd, stream] of [
+      [shell.fds.stdout, EXEC_STREAM.STDOUT],
+      [shell.fds.stderr, EXEC_STREAM.STDERR],
+    ] as const) {
+      fd.on('data', (chunk: Buffer) => {
+        if (!wrote) {
+          wrote = true;
+          const output = Buffer.from(JSON.stringify({ output: Date.now() }));
+          response.next(new Chunk(execFrame(EXEC_STREAM.TIMING, output), output.length));
+        }
+        send(stream, chunk);
+      });
+    }
     shell.subscribe({
       next: (exit) => send(EXEC_STREAM.EXIT, Buffer.from(JSON.stringify(exit))),
       // Lambda freezes a function when its response ends, so what stdout still holds has to reach the log first, and
@@ -334,7 +351,7 @@ export class ShellResponse extends Subject<ShellExit> implements ILoggable {
   public relaying = true;
   private _bytes: number = 0;
   private _code?: number;
-  private _pid?: number;
+  public pid?: number;
   private _recent: string[] = [];
   private _sample?: ProcessSample;
 
@@ -398,7 +415,7 @@ export class ShellResponse extends Subject<ShellExit> implements ILoggable {
 
   /** Ends a background command and everything it started: it leads its own process group. */
   kill(): void {
-    const { _pid: pid } = this;
+    const { pid } = this;
     if (!pid) {
       return;
     }
@@ -415,7 +432,7 @@ export class ShellResponse extends Subject<ShellExit> implements ILoggable {
 
   /** Read the command's /proc status until it exits; the last reading survives it. */
   watch(pid: number): void {
-    this._pid = pid;
+    this.pid = pid;
     interval(SAMPLE_MS)
       .pipe(
         startWith(0),
