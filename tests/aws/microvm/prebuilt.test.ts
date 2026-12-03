@@ -232,12 +232,25 @@ describe('aws microvm compute from a prebuilt image', () => {
     });
 
     it('builds its own once a layer is pushed since', async () => {
+      let made = false;
       const { compute, sent } = setup({
         ...(await built()),
         HeadObjectCommand: () => Promise.reject(missing('NotFound')),
         UpdateAssumeRolePolicyCommand: () => ({}),
         GetRoleCommand: () => ({ Role: { Arn: `arn:aws:iam::${ACCOUNT}:role/box` } }),
-        CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
+        CreateMicrovmImageCommand: () => ((made = true), { imageVersion: '1.0' }),
+        GetMicrovmImageCommand: () =>
+          made
+            ? { state: 'CREATED', latestActiveImageVersion: '1.0' }
+            : Promise.reject(missing('ResourceNotFoundException')),
+        ListMicrovmsCommand: () => ({ items: [] }),
+        RunMicrovmCommand: () => ({ microvmId: MICROVM_ID }),
+        GetMicrovmCommand: () => ({
+          microvmId: MICROVM_ID,
+          state: 'RUNNING',
+          endpoint: 'vm.example',
+          imageVersion: '1.0',
+        }),
       });
       jest.spyOn(compute['environment'].images, 'pullImage').mockReturnValue(
         of({
@@ -250,7 +263,9 @@ describe('aws microvm compute from a prebuilt image', () => {
       await compute.create(SPEC, new AbortController().signal);
 
       expect(names(sent)).toContain('CreateMicrovmImageCommand');
-      expect(names(sent)).not.toContain('RunMicrovmCommand');
+      expect(input(sent, 'RunMicrovmCommand').imageIdentifier).toBe(
+        `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:box-abcde`
+      );
     });
 
     it('keeps its record by its VM', async () => {
@@ -305,18 +320,33 @@ describe('aws microvm compute from a prebuilt image', () => {
     });
 
     it('builds its own image when no version of the prebuilt one was built from its spec', async () => {
+      let made = false;
       const { compute, sent } = setup({
         ...(await built([{ imageVersion: '1', state: 'SUCCESSFUL', description: 'sha256:other spec:other' }])),
         HeadObjectCommand: () => Promise.reject(missing('NotFound')),
         UpdateAssumeRolePolicyCommand: () => ({}),
         GetRoleCommand: () => ({ Role: { Arn: `arn:aws:iam::${ACCOUNT}:role/box` } }),
-        CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
+        CreateMicrovmImageCommand: () => ((made = true), { imageVersion: '1.0' }),
+        GetMicrovmImageCommand: () =>
+          made
+            ? { state: 'CREATED', latestActiveImageVersion: '1.0' }
+            : Promise.reject(missing('ResourceNotFoundException')),
+        ListMicrovmsCommand: () => ({ items: [] }),
+        RunMicrovmCommand: () => ({ microvmId: MICROVM_ID }),
+        GetMicrovmCommand: () => ({
+          microvmId: MICROVM_ID,
+          state: 'RUNNING',
+          endpoint: 'vm.example',
+          imageVersion: '1.0',
+        }),
       });
 
       await compute.create(SPEC, new AbortController().signal);
 
       expect(names(sent)).toContain('CreateMicrovmImageCommand');
-      expect(names(sent)).not.toContain('RunMicrovmCommand');
+      expect(input(sent, 'RunMicrovmCommand').imageIdentifier).toBe(
+        `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:box-abcde`
+      );
     });
 
     it('ends a VM it started for a sandbox it could not keep a record of', async () => {
