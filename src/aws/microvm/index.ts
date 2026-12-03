@@ -166,12 +166,14 @@ const HOOKS = {
   microvmHooks: { run: 'ENABLED', runTimeoutInSeconds: 60 },
 } satisfies CreateMicrovmImageCommandInput['hooks'];
 const CAPABILITIES: NonNullable<CreateMicrovmImageCommandInput['additionalOsCapabilities']> = ['ALL'];
+/** AWS's base image rowdy builds on, by the last part of its ARN: another is a different OS under the sandbox. */
+const BASE_IMAGE = 'al2023-1';
 
 /**
  * What a prebuilt image is built from, as its build-spec hash covers it. Its image goes in by its platform digest, not
- * the tag it was asked for by, so a caller asking by any tag, or by digest, matches it. Its layers go in by the
- * references asked for, not their digests, and rowdy's version and ECR copy not at all, so an image keeps matching
- * across rowdy releases and layer pushes with the layers it was built with. Those are in its tags, outside the hash.
+ * the tag it was asked for by, so a caller asking by any tag, or by digest, matches it. Its layers go in by reference
+ * and digest, so a sandbox runs only the layers it resolved, and a layer pushed since is a new version. rowdy's
+ * version and ECR copy are in its tags, outside the hash.
  */
 export type PrebuildSpec = {
   registry: string;
@@ -676,7 +678,7 @@ export class MicrovmImage extends AwsResource {
           name: Source.name,
           sha256: Source.digest.replace(/^sha256:/, ''),
           platform: Platform,
-          layers: Layers.map(({ from }) => from),
+          layers: Layers.map(({ from, digest }) => `${from}@${digest}`),
           entrypoint: ROWDY_BIN,
           baseImageArn,
           baseImageVersion,
@@ -783,11 +785,11 @@ export class MicrovmImage extends AwsResource {
     );
   }
 
-  /** AWS's newest base image with a version available for `architecture`, and that newest version, pinned. */
+  /** AWS's BASE_IMAGE, with its newest version available for `architecture`, pinned. */
   private baseImage(architecture: string): Observable<{ imageArn: string; imageVersion: string }> {
     return defer(() => this.microvms.send(new ListManagedMicrovmImagesCommand({}))).pipe(
       switchMap(({ items = [] }) =>
-        from([...items].sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)))
+        from(items.filter(({ imageArn }) => imageArn?.endsWith(`:microvm-image:${BASE_IMAGE}`)))
       ),
       concatMap(({ imageArn }) =>
         from(this.microvms.send(new ListManagedMicrovmImageVersionsCommand({ imageIdentifier: imageArn }))).pipe(

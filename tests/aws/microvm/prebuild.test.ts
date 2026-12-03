@@ -308,27 +308,37 @@ describe('aws microvm prebuild', () => {
     expect(Object.values(tags(sent)).join(' ')).not.toContain('secret-value');
   });
 
-  it('names the same spec the same, whatever its layers and rowdy are now', async () => {
+  it('describes the same spec the same, whatever rowdy builds it', async () => {
     const first = setup();
-    const moved = setup(
-      {},
-      {
-        ...PULLED,
-        ImageUri: IMAGE_URI.replace('sha256:ecr', 'sha256:recopied'),
-        Layers: [
-          { ...ROWDY, digest: `sha256:${'f'.repeat(64)}` },
-          { ...TUNNELD, digest: `sha256:${'e'.repeat(64)}` },
-        ],
-      }
-    );
-    Object.assign(moved.environment, { version: '9.9.9' });
+    const later = setup();
+    Object.assign(later.environment, { version: '9.9.9' });
 
-    await Promise.all([build(first.image), build(moved.image)]);
+    await Promise.all([build(first.image), build(later.image)]);
 
     const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand');
-    expect(named(moved.sent).name).toBe(named(first.sent).name);
-    expect(named(moved.sent).description).toBe(named(first.sent).description);
-    expect(tags(moved.sent)).toMatchObject({ rowdy: '9.9.9', 'layer.1': `${TUNNELD.from}@sha256:${'e'.repeat(64)}` });
+    expect(named(later.sent).name).toBe(named(first.sent).name);
+    expect(named(later.sent).description).toBe(named(first.sent).description);
+    expect(tags(later.sent)).toMatchObject({ rowdy: '9.9.9' });
+  });
+
+  it.each([
+    ['rowdy', 0],
+    ['another layer', 1],
+  ])('describes an image anew, under the same name, once %s is pushed', async (_, index) => {
+    const first = setup();
+    const layers = [ROWDY, TUNNELD];
+    layers[index] = { ...layers[index]!, digest: `sha256:${'f'.repeat(64)}` };
+    const pushed = setup(
+      {},
+      { ...PULLED, ImageUri: IMAGE_URI.replace('sha256:ecr', 'sha256:recopied'), Layers: layers }
+    );
+
+    await Promise.all([build(first.image), build(pushed.image)]);
+
+    const named = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand');
+    expect(named(pushed.sent).name).toBe(named(first.sent).name);
+    expect(named(pushed.sent).description).not.toBe(named(first.sent).description);
+    expect(tags(pushed.sent)[`layer.${index}`]).toBe(`${layers[index]!.from}@sha256:${'f'.repeat(64)}`);
   });
 
   it('builds the same version by any tag, or by its digest alone, names it by the tag, and tags only a tag that was asked for', async () => {
@@ -372,7 +382,7 @@ describe('aws microvm prebuild', () => {
     const { name } = input(sent, 'CreateMicrovmImageCommand') as { name: string };
     const spec = sent.find((s) => s.name === 'PutObjectCommand' && s.input.Key === `${name}/spec.json`)!.input;
     expect(JSON.parse(spec.Body as string)).toMatchObject({
-      layers: [ROWDY.from, TUNNELD.from],
+      layers: [`${ROWDY.from}@${ROWDY.digest}`, `${TUNNELD.from}@${TUNNELD.digest}`],
       entrypoint: '/usr/local/bin/rowdy',
       spec: tags(sent).spec,
       tags: { 'layer.0': `${ROWDY.from}@${ROWDY.digest}`, rowdy: expect.any(String) },
