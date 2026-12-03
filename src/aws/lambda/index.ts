@@ -108,12 +108,12 @@ import {
   isTransient,
   PROPAGATION,
   roleName,
-  ROWDY_BIN,
+  ROWDY_ENTRYPOINT,
   SANDBOX_ROLE_PATH,
 } from '../shared';
 import { TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
 
-export { _create, CONFLICT, fit, isNotFound, isPropagating, isTransient, PROPAGATION, ROWDY_BIN };
+export { _create, CONFLICT, fit, isNotFound, isPropagating, isTransient, PROPAGATION, ROWDY_ENTRYPOINT };
 
 export const tagify = (prefix: string, map?: object) =>
   Object.entries(JSON.parse(JSON.stringify(map || {}))).reduce(
@@ -223,7 +223,7 @@ export class LambdaFunction extends AwsResource {
   private Timeout = new BehaviorSubject<number | undefined>(undefined);
   private Environment = new BehaviorSubject<Record<string, string>>({});
   private Tags = new BehaviorSubject<Record<string, string>>({});
-  private EntryPoint = new BehaviorSubject<string[]>([ROWDY_BIN]);
+  private EntryPoint = new BehaviorSubject<string[]>([...ROWDY_ENTRYPOINT]);
   private Command = new BehaviorSubject<string[] | undefined>(undefined);
   private WorkingDirectory = new BehaviorSubject<string | undefined>(undefined);
   private Routes = new BehaviorSubject<Routes>(Routes.empty());
@@ -738,7 +738,9 @@ export class LambdaFunction extends AwsResource {
   private withServe(): this {
     const entryPoint = this.EntryPoint.getValue();
     if (!entryPoint.includes('serve')) {
-      entryPoint.push('serve');
+      // After `--`, rowdy takes it for the command.
+      const end = entryPoint.indexOf('--');
+      entryPoint.splice(end < 0 ? entryPoint.length : end, 0, 'serve');
     }
     this.EntryPoint.next(entryPoint);
     return this.withEnvironment('ROWDY_GRPC_URL', `http://localhost:7939`);
@@ -1255,7 +1257,7 @@ export class LambdaFunction extends AwsResource {
                 // 0700). Lambda starts rowdy in `/`, and rowdy changes to ROWDY_WORKDIR itself.
                 Environment: { ...Environment, ROWDY_WORKDIR: WorkingDirectory || '/' },
                 ImageUri,
-                EntryPoint: [...EntryPoint, '--'], // TODO: add the "--" before this
+                EntryPoint,
                 Command,
                 WorkingDirectory: '/',
               }))

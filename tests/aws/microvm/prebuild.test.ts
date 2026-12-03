@@ -414,7 +414,7 @@ describe('aws microvm prebuild', () => {
     const spec = sent.find((s) => s.name === 'PutObjectCommand' && s.input.Key === `${name}/spec.json`)!.input;
     expect(JSON.parse(spec.Body as string)).toMatchObject({
       layers: [`${ROWDY.from}@${ROWDY.digest}`, `${TUNNELD.from}@${TUNNELD.digest}`],
-      entrypoint: '/usr/local/bin/rowdy',
+      entrypoint: ['/usr/local/bin/rowdy', '--'],
       spec: tags(sent).spec,
       tags: { 'layer.0': `${ROWDY.from}@${ROWDY.digest}`, rowdy: expect.any(String) },
     });
