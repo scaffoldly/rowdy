@@ -23,6 +23,7 @@ import {
   ListManagedMicrovmImageVersionsCommand,
   paginateListMicrovmImageVersions,
   paginateListMicrovms,
+  TagResourceCommand,
   UpdateMicrovmImageCommand,
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
@@ -870,6 +871,16 @@ export class MicrovmImage extends AwsResource {
                   throw error;
                 }),
               PROPAGATION
+            )
+          ),
+          // A prebuilt image's tags say what its newest version is built from: an update leaves them as they were.
+          switchMap((created) =>
+            iif(
+              () => !!image && !!spec.description && !!spec.tags,
+              defer(() =>
+                this.microvms.send(new TagResourceCommand({ Resource: imageIdentifier, Tags: spec.tags }))
+              ).pipe(map(() => created)),
+              of(created)
             )
           ),
           // A new sandbox's image once tag search has its tags, which is how `list` finds it.
