@@ -82,6 +82,7 @@ describe('aws microvm prebuild', () => {
       ListMicrovmImageVersionsCommand: () => ({ items: [] }),
       ListMicrovmsCommand: () => ({ items: [] }),
       DeleteMicrovmImageVersionCommand: () => ({}),
+      TagResourceCommand: () => ({}),
     };
     const send: Client['send'] = async (command) => {
       const { name } = command.constructor;
@@ -146,6 +147,36 @@ describe('aws microvm prebuild', () => {
       description: expect.stringMatching(/^sha256:[0-9a-f]{64} spec:[0-9a-f]{64}$/),
     });
     expect(image.State.Built).toBe(true);
+  });
+
+  it("tags the image anew when rebuilt, as its version's", async () => {
+    const { image, sent } = setup({
+      GetMicrovmImageCommand: () => ({ state: 'CREATED', latestActiveImageVersion: '1.0' }),
+      ListMicrovmImageVersionsCommand: () => ({
+        items: [{ imageVersion: '1.0', state: 'SUCCESSFUL', description: 'sha256:old spec:old' }],
+      }),
+      UpdateMicrovmImageCommand: () => ({ imageVersion: '2.0' }),
+    });
+
+    await build(image);
+
+    expect(input(sent, 'TagResourceCommand')).toEqual({
+      Resource: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:ubuntu-latest-amd64-512-privileged',
+      Tags: expect.objectContaining({
+        spec: (input(sent, 'UpdateMicrovmImageCommand').description as string).split(' spec:')[1],
+        'layer.0': `${ROWDY.from}@${ROWDY.digest}`,
+        'layer.1': `${TUNNELD.from}@${TUNNELD.digest}`,
+      }),
+    });
+    expect(names(sent).indexOf('TagResourceCommand')).toBeGreaterThan(names(sent).indexOf('UpdateMicrovmImageCommand'));
+  });
+
+  it('tags a new image only as it creates it', async () => {
+    const { image, sent } = setup();
+
+    await build(image);
+
+    expect(names(sent)).not.toContain('TagResourceCommand');
   });
 
   it('copies its image for the platform, with rowdy first', async () => {
