@@ -80,7 +80,7 @@ import {
   isTransient,
   PROPAGATION,
   roleName,
-  ROWDY_BIN,
+  ROWDY_ENTRYPOINT,
   SANDBOX_ROLE_PATH,
 } from '../shared';
 import { ownedBucket } from '../s3';
@@ -183,7 +183,7 @@ export type PrebuildSpec = {
   sha256: string;
   platform: string;
   layers: string[];
-  entrypoint: string;
+  entrypoint: string[];
   baseImageArn: string;
   baseImageVersion: string;
   architecture: string;
@@ -416,7 +416,9 @@ export class MicrovmImage extends AwsResource {
               tap((pulled) => {
                 this.Pulled.next(pulled);
                 this.ImageUri.next(pulled.ImageUri);
-                this.Dockerfile.next(`FROM ${pulled.ImageUri}\nENTRYPOINT ["${ROWDY_BIN}"]\n`);
+                this.Dockerfile.next(
+                  `FROM ${pulled.ImageUri}\n${ROWDY_ENTRYPOINT.length ? `ENTRYPOINT ${JSON.stringify(ROWDY_ENTRYPOINT)}\n` : ''}`
+                );
               })
             ),
             this.baseImage(architecture).pipe(
@@ -669,7 +671,7 @@ export class MicrovmImage extends AwsResource {
     }).pipe(
       map(({ pulled, base: { imageArn: baseImageArn, imageVersion: baseImageVersion }, from }) => {
         const { Image, Source, Layers = [] } = pulled;
-        const Dockerfile = `FROM ${pulled.ImageUri}\nENTRYPOINT ["${ROWDY_BIN}"]\n`;
+        const Dockerfile = `FROM ${pulled.ImageUri}\n${ROWDY_ENTRYPOINT.length ? `ENTRYPOINT ${JSON.stringify(ROWDY_ENTRYPOINT)}\n` : ''}`;
         if (!Source?.digest) {
           throw new Error(`${Image} has no ${Platform} digest to name its image by`);
         }
@@ -680,7 +682,7 @@ export class MicrovmImage extends AwsResource {
           sha256: Source.digest.replace(/^sha256:/, ''),
           platform: Platform,
           layers: Layers.map(({ from, digest }) => `${from}@${digest}`),
-          entrypoint: ROWDY_BIN,
+          entrypoint: ROWDY_ENTRYPOINT,
           baseImageArn,
           baseImageVersion,
           architecture,

@@ -4,7 +4,10 @@ import type { Image } from '../api/internal/transfer';
 
 // DEVNOTE: Where the Dockerfile puts the binary in the layers appended to every deployed image.
 // Absolute, so the entrypoint does not depend on the image's PATH.
-export const ROWDY_BIN = '/usr/local/bin/rowdy';
+export const ROWDY_ENTRYPOINT =
+  process.env.ROWDY_ENTRYPOINT !== undefined
+    ? process.env.ROWDY_ENTRYPOINT.split(' ').filter(Boolean)
+    : ['/usr/local/bin/rowdy', '--'];
 
 // DEVNOTE: IAM role names and Lambda function names are limited to 64 characters. A longer value
 // keeps its head and suffix, with a hash of the full value so distinct names stay distinct.

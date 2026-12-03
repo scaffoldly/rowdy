@@ -8,7 +8,7 @@ import {
   LambdaFunction,
   CONFLICT,
   PROPAGATION,
-  ROWDY_BIN,
+  ROWDY_ENTRYPOINT,
   waitForSuccess,
 } from '../../../src/aws/lambda/index';
 import { inspect } from 'util';
@@ -944,7 +944,7 @@ describe('aws lambda working directory', () => {
       State: 'Active',
       LastUpdateStatus: 'Successful',
       MemorySize: 128,
-      ImageConfigResponse: { ImageConfig: { EntryPoint: [ROWDY_BIN, '--'], Command: ['/app-binary'] } },
+      ImageConfigResponse: { ImageConfig: { EntryPoint: ROWDY_ENTRYPOINT, Command: ['/app-binary'] } },
       Environment: { Variables: {} },
     };
     const sent: Sent[] = [];
@@ -1133,7 +1133,7 @@ describe('aws lambda timeout', () => {
       MemorySize: 128,
       Timeout: 300,
       ImageConfigResponse: {
-        ImageConfig: { EntryPoint: [ROWDY_BIN, '--'], Command: ['/app-binary'], WorkingDirectory: '/' },
+        ImageConfig: { EntryPoint: ROWDY_ENTRYPOINT, Command: ['/app-binary'], WorkingDirectory: '/' },
       },
       Environment: { Variables: { ROWDY_WORKDIR: '/' } },
     };
@@ -1427,11 +1427,11 @@ describe('aws lambda alias pruning', () => {
 describe('aws lambda entrypoint', () => {
   it('starts the binary by the absolute path the Dockerfile copies it to', () => {
     const dockerfile = readFileSync(join(__dirname, '../../../Dockerfile'), 'utf8');
-    expect(dockerfile).toMatch(new RegExp(`^COPY --from=build /work/bin/rowdy ${ROWDY_BIN}$`, 'm'));
-    expect(dockerfile).toMatch(new RegExp(`^ENTRYPOINT \\[ "${ROWDY_BIN}" \\]$`, 'm'));
+    expect(dockerfile).toMatch(new RegExp(`^COPY --from=build /work/bin/rowdy ${ROWDY_ENTRYPOINT[0]}$`, 'm'));
+    expect(dockerfile).toMatch(new RegExp(`^ENTRYPOINT \\[ "${ROWDY_ENTRYPOINT[0]}" \\]$`, 'm'));
 
     const fn = new LambdaFunction('Container', new LambdaImageService(new Environment(new Logger())));
-    expect(fn['EntryPoint'].getValue()).toEqual([ROWDY_BIN]);
+    expect(fn['EntryPoint'].getValue()).toEqual(ROWDY_ENTRYPOINT);
   });
 
   describe('host stores', () => {
