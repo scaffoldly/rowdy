@@ -393,8 +393,10 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     const created$ = prebuilt$.pipe(
       switchMap((found) => {
         if (!found) {
+          // Built and waited for, it runs as one from a prebuilt image does; not waited for, its first command starts it.
           return this.image.observe().pipe(
             last(),
+            switchMap(() => (wait ? this.vm() : of(undefined))),
             map(() => this)
           );
         }

@@ -53,6 +53,8 @@ describe('aws microvm compute', () => {
   ): { compute: MicrovmCompute; sent: Sent[] } => {
     const compute = new MicrovmCompute(new MicrovmRuntime(), environment);
     const sent: Sent[] = [];
+    // An image is there, built, once it's created.
+    let built = false;
     const defaults: Record<string, Handler> = {
       ListManagedMicrovmImagesCommand: () => ({ items: [{ imageArn: BASE_ARN, createdAt: new Date(1) }] }),
       ListManagedMicrovmImageVersionsCommand: () => ({ items: [AVAILABLE] }),
@@ -66,10 +68,16 @@ describe('aws microvm compute', () => {
       UpdateAssumeRolePolicyCommand: () => ({}),
       GetRoleCommand: () => ({ Role: { Arn: ROLE_ARN } }),
       PutRolePolicyCommand: () => ({}),
-      GetMicrovmImageCommand: () => Promise.reject(missing('ResourceNotFoundException')),
+      GetMicrovmImageCommand: () =>
+        built
+          ? { state: 'CREATED', latestActiveImageVersion: '1.0' }
+          : Promise.reject(missing('ResourceNotFoundException')),
       CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
       UpdateMicrovmImageCommand: () => ({ imageVersion: '2.0' }),
       GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL' }),
+      ListMicrovmsCommand: () => ({ items: [] }),
+      RunMicrovmCommand: () => ({ microvmId: 'mvm-1' }),
+      GetMicrovmCommand: () => ({ microvmId: 'mvm-1', state: 'RUNNING', endpoint: 'vm.example', imageVersion: '1.0' }),
       GetResourcesCommand: ({ ResourceARNList }) => ({
         ResourceTagMappingList: ((ResourceARNList as string[] | undefined) ?? []).map((ResourceARN) => ({
           ResourceARN,
@@ -82,7 +90,9 @@ describe('aws microvm compute', () => {
       sent.push({ name, input: command.input });
       const handler = handlers[name] ?? defaults[name];
       if (!handler) throw new Error(`unexpected ${name}`);
-      return handler(command.input);
+      const result = await handler(command.input);
+      if (name === 'CreateMicrovmImageCommand') built = true;
+      return result;
     };
     const { image } = compute as unknown as {
       image: Record<'iam' | 'logs' | 'microvms' | 's3' | 'sts' | 'tagging', Client>;
@@ -169,6 +179,52 @@ describe('aws microvm compute', () => {
       expect(compute.sandboxId).toBe('sandbox-box');
     });
 
+    it('starts its VM once built, as one from a prebuilt image is started', async () => {
+      let built = false;
+      const { compute, sent } = setup({
+        CreateMicrovmImageCommand: () => ((built = true), { imageVersion: '1.0' }),
+        GetMicrovmImageCommand: () =>
+          built
+            ? { latestActiveImageVersion: '1.0', tags: { 'run.rowdy.timeout': '60' } }
+            : Promise.reject(missing('ResourceNotFoundException')),
+        GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL', buildRoleArn: ROLE_ARN }),
+        ListMicrovmsCommand: () => ({ items: [] }),
+        RunMicrovmCommand: () => ({ microvmId: 'mvm-1' }),
+        GetMicrovmCommand: () => ({
+          microvmId: 'mvm-1',
+          state: 'RUNNING',
+          endpoint: 'vm.example',
+          imageVersion: '1.0',
+        }),
+      });
+
+      await create(compute);
+
+      expect(input(sent, 'RunMicrovmCommand')).toMatchObject({
+        imageIdentifier: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:sandbox-box',
+        imageVersion: '1.0',
+        executionRoleArn: ROLE_ARN,
+      });
+      expect(names(sent).indexOf('RunMicrovmCommand')).toBeGreaterThan(
+        names(sent).indexOf('CreateMicrovmImageCommand')
+      );
+    });
+
+    it('rejects when its VM stops as it starts', async () => {
+      let built = false;
+      const { compute } = setup({
+        CreateMicrovmImageCommand: () => ((built = true), { imageVersion: '1.0' }),
+        GetMicrovmImageCommand: () =>
+          built ? { latestActiveImageVersion: '1.0' } : Promise.reject(missing('ResourceNotFoundException')),
+        GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL', buildRoleArn: ROLE_ARN }),
+        ListMicrovmsCommand: () => ({ items: [] }),
+        RunMicrovmCommand: () => ({ microvmId: 'mvm-1' }),
+        GetMicrovmCommand: () => ({ microvmId: 'mvm-1', state: 'TERMINATED', stateReason: 'capacity' }),
+      });
+
+      await expect(create(compute)).rejects.toThrow('capacity');
+    });
+
     it('builds FROM the image in ECR with rowdy as the entrypoint', async () => {
       const { compute, sent } = setup();
 
@@ -225,14 +281,6 @@ describe('aws microvm compute', () => {
       await create(b.compute);
 
       expect(input(a.sent, 'PutObjectCommand').Body).toEqual(input(b.sent, 'PutObjectCommand').Body);
-    });
-
-    it('starts no VM', async () => {
-      const { compute, sent } = setup();
-
-      await create(compute);
-
-      expect(names(sent).filter((name) => /Run|Microvm$/.test(name))).toEqual([]);
     });
 
     const md5 = async (): Promise<string> => {
@@ -327,7 +375,8 @@ describe('aws microvm compute', () => {
 
       await create(compute);
 
-      expect(names(sent).filter((name) => name === 'GetMicrovmImageCommand')).toHaveLength(2);
+      // Two while it builds, then one as its VM starts.
+      expect(names(sent).filter((name) => name === 'GetMicrovmImageCommand')).toHaveLength(3);
     });
 
     it('waits for the build', async () => {
@@ -336,7 +385,8 @@ describe('aws microvm compute', () => {
 
       await create(compute);
 
-      expect(names(sent).filter((name) => name === 'GetMicrovmImageVersionCommand')).toHaveLength(3);
+      const building = names(sent).slice(0, names(sent).indexOf('ListMicrovmsCommand'));
+      expect(building.filter((name) => name === 'GetMicrovmImageVersionCommand')).toHaveLength(3);
     });
 
     describe('without waiting', () => {
@@ -350,6 +400,14 @@ describe('aws microvm compute', () => {
         expect(compute.sandboxId).toBe('sandbox-box');
         expect(names(sent)).toContain('CreateMicrovmImageCommand');
         expect(names(sent)).not.toContain('GetMicrovmImageVersionCommand');
+      });
+
+      it('starts no VM before its image is built', async () => {
+        const { compute, sent } = setup({ GetMicrovmImageVersionCommand: () => ({ state: 'IN_PROGRESS' }) });
+
+        await start(compute);
+
+        expect(names(sent)).not.toContain('RunMicrovmCommand');
       });
 
       it('leaves a build already running to finish', async () => {
