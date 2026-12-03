@@ -220,10 +220,25 @@ describe('aws microvm compute from a prebuilt image', () => {
       );
     });
 
-    it('finds one built on another rowdy, with layers pushed since', async () => {
+    it('finds one built on another rowdy', async () => {
       const handlers = await built();
       const { compute, sent } = setup(handlers);
       Object.assign(compute['environment'], { version: '9.9.9' });
+
+      await compute.create(SPEC, new AbortController().signal);
+
+      expect(compute.sandboxId).toBe(MICROVM_ID);
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    });
+
+    it('builds its own once a layer is pushed since', async () => {
+      const { compute, sent } = setup({
+        ...(await built()),
+        HeadObjectCommand: () => Promise.reject(missing('NotFound')),
+        UpdateAssumeRolePolicyCommand: () => ({}),
+        GetRoleCommand: () => ({ Role: { Arn: `arn:aws:iam::${ACCOUNT}:role/box` } }),
+        CreateMicrovmImageCommand: () => ({ imageVersion: '1.0' }),
+      });
       jest.spyOn(compute['environment'].images, 'pullImage').mockReturnValue(
         of({
           ...PULLED,
@@ -234,8 +249,8 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       await compute.create(SPEC, new AbortController().signal);
 
-      expect(compute.sandboxId).toBe(MICROVM_ID);
-      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+      expect(names(sent)).toContain('CreateMicrovmImageCommand');
+      expect(names(sent)).not.toContain('RunMicrovmCommand');
     });
 
     it('keeps its record by its VM', async () => {

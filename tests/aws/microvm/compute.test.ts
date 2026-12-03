@@ -480,12 +480,23 @@ describe('aws microvm compute', () => {
       ],
     });
 
-    it("uses AWS's newest", async () => {
+    it('uses al2023-1, never a newer image', async () => {
       const { compute, sent } = setup({ ListManagedMicrovmImagesCommand: images });
 
       await create(compute);
 
-      expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({ baseImageArn: NEWER });
+      expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({ baseImageArn: BASE_ARN });
+      expect(
+        sent.filter((s) => s.name === 'ListManagedMicrovmImageVersionsCommand').map((s) => s.input.imageIdentifier)
+      ).not.toContain(NEWER);
+    });
+
+    it('rejects without al2023-1', async () => {
+      const { compute } = setup({
+        ListManagedMicrovmImagesCommand: () => ({ items: [{ imageArn: NEWER, createdAt: new Date(2) }] }),
+      });
+
+      await expect(create(compute)).rejects.toThrow('AWS has no base image for X86_64');
     });
 
     it.each([
@@ -493,15 +504,14 @@ describe('aws microvm compute', () => {
       ['expired', { ...AVAILABLE, status: 'EXPIRED' }],
     ])('skips one that is %s', async (_, version) => {
       const { compute, sent } = setup({
-        ListManagedMicrovmImagesCommand: images,
-        ListManagedMicrovmImageVersionsCommand: ({ imageIdentifier }) => ({
-          items: [imageIdentifier === NEWER ? version : AVAILABLE],
+        ListManagedMicrovmImageVersionsCommand: () => ({
+          items: [{ ...version, imageVersion: '2', createdAt: new Date(2) }, AVAILABLE],
         }),
       });
 
       await create(compute);
 
-      expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({ baseImageArn: BASE_ARN });
+      expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({ baseImageArn: BASE_ARN, baseImageVersion: '1' });
     });
 
     it('pins its newest version for the architecture', async () => {
