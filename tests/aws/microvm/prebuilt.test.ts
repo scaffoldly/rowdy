@@ -268,6 +268,19 @@ describe('aws microvm compute from a prebuilt image', () => {
       );
     });
 
+    it('keeps its secrets by its own name, never its prebuilt image', async () => {
+      const { compute, sent } = setup({
+        ...(await built()),
+        GetObjectCommand: () => Promise.reject(missing('NoSuchKey')),
+      });
+      await compute.create(SPEC, new AbortController().signal);
+
+      await compute.putSecret('TOKEN', 'abc');
+
+      const env = sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env'));
+      expect(env.map(({ input }) => input.Key)).toEqual(['box-abcde/.env']);
+    });
+
     it('keeps its record by its VM', async () => {
       const { compute, sent } = setup(await built());
 

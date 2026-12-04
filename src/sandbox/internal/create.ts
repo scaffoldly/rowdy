@@ -22,6 +22,9 @@ export class SandboxPromiseImpl<R extends string = string> implements SandboxPro
     this.created.then((sandbox) => sandbox.readFileToBuffer(...args));
   readonly mkDir: Sandbox<R>['mkDir'] = (...args) => this.created.then((sandbox) => sandbox.mkDir(...args));
   readonly url: Sandbox<R>['url'] = (...args) => this.created.then((sandbox) => sandbox.url(...args));
+  readonly putSecret: Sandbox<R>['putSecret'] = (...args) => this.created.then((sandbox) => sandbox.putSecret(...args));
+  readonly listSecrets: Sandbox<R>['listSecrets'] = (...args) =>
+    this.created.then((sandbox) => sandbox.listSecrets(...args));
   readonly refresh: Sandbox<R>['refresh'] = () => this.created.then((sandbox) => sandbox.refresh());
   readonly stop: Sandbox<R>['stop'] = () => this.created.then((sandbox) => sandbox.stop());
   readonly suspend: Sandbox<R>['suspend'] = () => this.created.then((sandbox) => sandbox.suspend());

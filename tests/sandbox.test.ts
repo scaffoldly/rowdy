@@ -597,6 +597,28 @@ describe('sandbox', () => {
         expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringMatching(/hidden/i) }));
       });
 
+      it("never logs a secret's value, even at trace", async () => {
+        const emit = jest.fn();
+        const sandbox = await SandboxImpl.create({
+          runtime: 'aws.lambda',
+          loggerProvider: { getLogger: () => ({ emit, enabled: () => true }) },
+          logLevel: 'trace',
+        });
+        const { compute } = sandbox as unknown as { compute: ISandboxCompute };
+
+        await sandbox.putSecret('TOKEN', 'hunter2').catch(() => undefined);
+        await compute.putSecret('TOKEN', 'hunter2').catch(() => undefined);
+        await sandbox.putSecret('GONE', null).catch(() => undefined);
+        await new Promise(setImmediate);
+        CdkInstrumentation.create({ loggerProvider: 'stderr' });
+
+        const records = JSON.stringify(emit.mock.calls);
+        expect(records).toContain('putSecret');
+        expect(records).toContain('(7 chars)');
+        expect(records).toContain('[deleted]');
+        expect(records).not.toContain('hunter2');
+      });
+
       it("logs to console.error with loggerProvider 'stderr'", async () => {
         const error = jest.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -1425,6 +1447,47 @@ describe('sandbox', () => {
       );
     });
 
+    it('rejects secrets on Lambda', async () => {
+      const { compute } = (await SandboxImpl.create({ runtime: 'aws.lambda' })) as unknown as {
+        compute: ISandboxCompute;
+      };
+      const refused = new SandboxError('secrets are not implemented on runtime aws.lambda');
+
+      await expect(compute.putSecret('TOKEN', 'value')).rejects.toThrow(refused);
+      await expect(compute.listSecrets()).rejects.toThrow(refused);
+      await expect(compute.getSecret('TOKEN')).rejects.toThrow(refused);
+      await expect(compute.getSecrets()).rejects.toThrow(refused);
+    });
+
+    it('passes the options of putSecret and listSecrets on, with its own signal too', async () => {
+      const sandbox = await SandboxImpl.create({ runtime: 'aws.lambda' });
+      const { compute } = sandbox as unknown as { compute: ISandboxCompute };
+      const put = jest.spyOn(compute, 'putSecret').mockResolvedValue();
+      const list = jest.spyOn(compute, 'listSecrets').mockResolvedValue([]);
+
+      await sandbox.putSecret('TOKEN', 'value', { meta: { sub: 'github:1' } });
+      await sandbox.listSecrets({ meta: { sub: 'github:1' } });
+
+      expect(put).toHaveBeenCalledWith(
+        'TOKEN',
+        'value',
+        expect.objectContaining({ meta: { sub: 'github:1' }, signal: expect.any(AbortSignal) })
+      );
+      expect(list).toHaveBeenCalledWith(
+        expect.objectContaining({ meta: { sub: 'github:1' }, signal: expect.any(AbortSignal) })
+      );
+    });
+
+    it('passes putSecret and listSecrets on to its runtime, from a sandbox on its way too', async () => {
+      const refused = new SandboxError('secrets are not implemented on runtime aws.lambda');
+      const sandbox = await Sandbox.create({ runtime: 'aws.lambda' });
+
+      await expect(sandbox.putSecret('TOKEN', 'value')).rejects.toThrow(refused);
+      await expect(sandbox.listSecrets()).rejects.toThrow(refused);
+      await expect(Sandbox.create({ runtime: 'aws.lambda' }).listSecrets()).rejects.toThrow(refused);
+      await expect(Sandbox.create({ runtime: 'aws.lambda' }).putSecret('TOKEN', 'value')).rejects.toThrow(refused);
+    });
+
     it('rejects url on Lambda', async () => {
       const sandbox = await Sandbox.create({ runtime: 'aws.lambda' });
 
@@ -1611,6 +1674,10 @@ describe('sandbox', () => {
             readFile: refused,
             mkDir: refused,
             url: refused,
+            putSecret: refused,
+            listSecrets: refused,
+            getSecret: refused,
+            getSecrets: refused,
           };
           made.set(compute.name, compute);
           return compute;
