@@ -345,12 +345,12 @@ describe('aws microvm pipeline', () => {
 
     it("runs a command with the run hook's env under its secrets, under the command's own", async () => {
       const url = await serve();
+      const runHookPayload = Buffer.from(
+        JSON.stringify({ env: { MODE: 'env', OTHER: 'env' }, secrets: { MODE: 'secret', TOKEN: 'secret', NUMBER: 1 } })
+      ).toString('base64');
       const run = await fetch(`${url}${HOOKS}/run`, {
         method: 'POST',
-        body: JSON.stringify({
-          env: { MODE: 'env', OTHER: 'env' },
-          secrets: { MODE: 'secret', TOKEN: 'secret', NUMBER: 1 },
-        }),
+        body: JSON.stringify({ microvmId: 'mvm-1', runHookPayload }),
       });
 
       const mine = await frames(
@@ -363,14 +363,13 @@ describe('aws microvm pipeline', () => {
       expect(text(mine, EXEC_STREAM.STDOUT)).toBe('secret secret mine m []\n');
     });
 
-    it('reads the payload from an envelope too, as a string in its runHookPayload', async () => {
+    it('reads the payload as the whole body too, its base64 bare', async () => {
       const url = await serve();
-      const runHookPayload = JSON.stringify({ env: { MODE: 'env' }, secrets: { TOKEN: 'secret' } });
+      const body = Buffer.from(JSON.stringify({ env: { MODE: 'env' }, secrets: { TOKEN: 'secret' } })).toString(
+        'base64'
+      );
 
-      const run = await fetch(`${url}${HOOKS}/run`, {
-        method: 'POST',
-        body: JSON.stringify({ microvmId: 'mvm-1', runHookPayload }),
-      });
+      const run = await fetch(`${url}${HOOKS}/run`, { method: 'POST', body });
       const mine = await frames(await exec(url, 'sh', ['-c', 'echo "$TOKEN $MODE"']));
 
       expect(run.status).toBe(200);
@@ -381,6 +380,10 @@ describe('aws microvm pipeline', () => {
       ['no body', undefined],
       ['one that is not JSON', 'not json'],
       ['JSON that is no object', '"text"'],
+      [
+        'an envelope whose payload is JSON, not its base64',
+        JSON.stringify({ runHookPayload: '{"env":{"TOKEN":"x"}}' }),
+      ],
     ])('answers a run hook with %s, giving commands nothing from it', async (_, body) => {
       const url = await serve();
 

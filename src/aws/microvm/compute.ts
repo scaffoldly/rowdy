@@ -87,7 +87,7 @@ const ASLEEP: ReadonlyArray<string> = ['SUSPENDING', 'SUSPENDED'];
 /** Seconds a VM exists, running or suspended. AWS's most, and not adjustable. */
 const LIFETIME = 28_800;
 
-/** The most bytes `RunMicrovm` takes as a VM's run hook payload. */
+/** The most bytes `RunMicrovm` takes as a VM's run hook payload: here, the base64 of its JSON. */
 const RUN_HOOK_PAYLOAD = 16_384;
 
 export { POLL };
@@ -952,12 +952,13 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
       switchMap(({ Bucket, ETag, payload }) => {
         const changed = change(payload);
         const Body = JSON.stringify(changed);
-        // As RunMicrovm takes it, so a VM always starts with it.
-        if (Buffer.byteLength(Body) > RUN_HOOK_PAYLOAD) {
+        // As RunMicrovm takes it, base64, so a VM always starts with it.
+        const encoded = Buffer.from(Body).toString('base64').length;
+        if (encoded > RUN_HOOK_PAYLOAD) {
           return throwError(
             () =>
               new SandboxError(
-                `A sandbox's env and secrets are at most ${RUN_HOOK_PAYLOAD} bytes as JSON, not ${Buffer.byteLength(Body)}`
+                `A sandbox's env and secrets are at most ${RUN_HOOK_PAYLOAD} bytes as base64 JSON, not ${encoded}`
               )
           );
         }
@@ -1275,7 +1276,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
           ingressNetworkConnectors: [connector('HTTP_INGRESS')],
           egressNetworkConnectors: [connector('INTERNET_EGRESS')],
           maximumDurationInSeconds: LIFETIME,
-          ...(payload && { runHookPayload: JSON.stringify(payload) }),
+          // Base64 of its JSON: a string with nothing in it to escape, in an envelope, a variable or a shell.
+          ...(payload && { runHookPayload: Buffer.from(JSON.stringify(payload)).toString('base64') }),
           // A quiet command doesn't count as traffic, so it's suspended with the VM.
           idlePolicy: {
             maxIdleDurationSeconds: Math.min(idle, LIFETIME),

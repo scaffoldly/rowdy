@@ -99,13 +99,15 @@ export class MicrovmRequest extends Request<MicrovmPipeline> {
     if (this.hook === 'run') {
       return from(text(this.req)).pipe(
         map((body) => {
-          // As rowdy's RunMicrovm sends it, `{ env, secrets }`, string values only. Anything else starts it with
-          // neither, never refused: a VM another tool started still runs. Never logged: it holds secrets.
+          // As rowdy's RunMicrovm sends it, base64 of `{ env, secrets }`, string values only. Anything else starts it
+          // with neither, never refused: a VM another tool started still runs. Never logged: it holds secrets.
           try {
-            const parsed: unknown = body ? JSON.parse(body) : {};
-            // In AWS's documented envelope, `{ microvmId, runHookPayload }`, as a string; a bare body is taken too.
-            const enveloped = (parsed as { runHookPayload?: unknown } | null)?.runHookPayload;
-            const payload: unknown = typeof enveloped === 'string' ? JSON.parse(enveloped) : parsed;
+            // In AWS's documented envelope, `{ microvmId, runHookPayload }`; the base64 as the whole body is taken too.
+            const envelope = body.trimStart().startsWith('{')
+              ? (JSON.parse(body) as { runHookPayload?: unknown } | null)
+              : undefined;
+            const encoded = typeof envelope?.runHookPayload === 'string' ? envelope.runHookPayload : body;
+            const payload: unknown = encoded ? JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) : {};
             const { env, secrets } = (payload && typeof payload === 'object' ? payload : {}) as Partial<SandboxPayload>;
             this.pipeline.runEnv = Object.fromEntries(
               [env, secrets].flatMap((values) =>

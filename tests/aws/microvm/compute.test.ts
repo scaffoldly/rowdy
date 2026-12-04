@@ -649,16 +649,18 @@ describe('aws microvm compute', () => {
 
         await create(compute);
 
-        expect(JSON.parse(input(sent, 'RunMicrovmCommand').runHookPayload as string)).toEqual({
+        expect(
+          JSON.parse(Buffer.from(input(sent, 'RunMicrovmCommand').runHookPayload as string, 'base64').toString())
+        ).toEqual({
           env: { A: 'b' },
           secrets: { TOKEN: 's' },
         });
       });
 
       it('refuses env and secrets past what a run hook takes, starting nothing', async () => {
-        const { compute, sent } = setup({ GetObjectCommand: () => stored({ secrets: { BIG: 'x'.repeat(16_384) } }) });
+        const { compute, sent } = setup({ GetObjectCommand: () => stored({ secrets: { BIG: 'x'.repeat(12_288) } }) });
 
-        await expect(create(compute)).rejects.toThrow(/at most 16384 bytes as JSON/);
+        await expect(create(compute)).rejects.toThrow(/at most 16384 bytes as base64 JSON/);
         expect(written(sent)).toBeUndefined();
         expect(names(sent)).not.toContain('RunMicrovmCommand');
       });
@@ -744,7 +746,9 @@ describe('aws microvm compute', () => {
         await create(compute);
         const before = sent.length;
 
-        await expect(compute.putSecret('BIG', 'x'.repeat(16_384))).rejects.toThrow(/at most 16384 bytes/);
+        await expect(compute.putSecret('BIG', 'x'.repeat(12_288))).rejects.toThrow(
+          /at most 16384 bytes as base64 JSON/
+        );
         expect(names(sent.slice(before))).not.toContain('PutObjectCommand');
       });
 
