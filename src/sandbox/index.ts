@@ -246,7 +246,33 @@ export type CommandOutputOptions = ExecOutputOptions;
  * A running sandbox. Its metadata is as AWS said when it was made or found, or since by `refresh()`, `stop()`,
  * `suspend()` or `resume()`. Disposing of it stops it, as `stop()` does, where it can stop.
  */
-export interface Sandbox<R extends string = Runtime> extends Readonly<SandboxMetadata<R>>, AsyncDisposable {
+/** What a secret's call takes besides its name and value. */
+export interface SecretOptions {
+  signal?: AbortSignal;
+  /** Tags on what's written. Nothing reads them back yet. */
+  meta?: Record<string, string>;
+}
+
+/** A sandbox's secrets, by name. */
+export interface ISecretProvider {
+  /** Sets the secret `name` to `value`, replacing what was there; a null `value` removes it. */
+  putSecret(name: string, value: string | null, options?: SecretOptions): Promise<void>;
+  /** Resolves with the names of its secrets, never their values. */
+  listSecrets(options?: SecretOptions): Promise<string[]>;
+}
+
+/** A sandbox's secrets, by name, read back as well. */
+export interface ISecretAccessor extends ISecretProvider {
+  /** Resolves with the secret `name`'s value, or undefined when there's none. */
+  getSecret(name: string, options?: SecretOptions): Promise<string | undefined>;
+  /** Resolves with every secret, by name. */
+  getSecrets(options?: SecretOptions): Promise<Record<string, string>>;
+}
+
+export interface Sandbox<R extends string = Runtime>
+  extends Readonly<SandboxMetadata<R>>,
+    AsyncDisposable,
+    ISecretProvider {
   /** Resolves when the command exits, whatever its exit code; rejects only if it could not run. */
   runCommand(cmd: string, args?: string[], options?: RunCommandOptions): Promise<CommandFinished>;
   /** Resolves once the command has started, with its handle. */

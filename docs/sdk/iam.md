@@ -150,7 +150,7 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
     {
       "Sid": "SandboxZips",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectTagging", "s3:DeleteObject"],
       "Resource": "arn:aws:s3:::rowdy-sandboxes-*/*",
       "Condition": { "StringEquals": { "aws:ResourceAccount": "123456789012" } }
     },
@@ -211,6 +211,14 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
   sandbox's zip. An S3 ARN names no account, so `aws:ResourceAccount` keeps `rowdy-sandboxes-*` to
   buckets in yours. `s3:PutBucketTagging` and `s3:TagResource` cover a bucket created with tags, whichever
   AWS checks.
+- **Secrets:** a microVM sandbox's secrets are one dotenv file in the sandbox bucket, `{name}/.env`.
+  `SandboxZips` already covers it: `putSecret` reads it with `s3:GetObject` and writes it with
+  `s3:PutObject`, only over the version it read, and `getSecret`, `getSecrets` and `listSecrets` read it.
+  A `putSecret` given `meta` tags the file with it, which takes `s3:PutObjectTagging` too.
+  Every command in a microVM sandbox reads it first, so its secrets are in the command's environment.
+  A missing file, or no sandbox bucket, is no secrets. A host role that can't read the file, though,
+  can't run any command in a microVM sandbox. A sandbox's own role can read only its zip, and a prebuilt
+  sandbox's VM has no role, so code in a VM can't read any sandbox's secrets, its own included.
 - **ECR:** an image is copied into a repository named after it, like `library/alpine`, so the
   repository ARN can't be narrower than the account.
 - **CloudWatch Logs:** rowdy makes each sandbox's log group, `/aws/lambda-microvms/{name}`, before it
@@ -318,7 +326,7 @@ sandbox's role today.
       "Sid": "ReadSandboxZip",
       "Effect": "Allow",
       "Action": "s3:GetObject",
-      "Resource": "arn:aws:s3:::rowdy-sandboxes-*/*",
+      "Resource": "arn:aws:s3:::rowdy-sandboxes-*/*.zip",
       "Condition": { "StringEquals": { "aws:ResourceAccount": "123456789012" } }
     },
     {
@@ -345,6 +353,9 @@ sandbox's role today.
   ]
 }
 ```
+
+`ReadSandboxZip` reaches only zips, `{name}/{image}.zip`. Records and every sandbox's `.env` sit in the
+same bucket, and a sandbox role can never read them, whatever policy it's given.
 
 An `aws.lambda` sandbox's `RowdyPolicy` also grants the X-Ray and EC2 network interface actions every
 Lambda function's role gets. The boundary leaves them out, since a sandbox has no VPC and no tracing.

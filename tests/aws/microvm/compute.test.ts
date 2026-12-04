@@ -7,7 +7,8 @@ import { ExecFinished } from '../../../src/api/types';
 import { MicrovmCompute, MicrovmRuntime, POLL, TERMINATE_POLL } from '../../../src/aws/microvm/compute';
 import { EXEC_STREAM, execFrame } from '../../../src/proxy/shell';
 import { EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT } from '../../../src/aws/microvm';
-import { ComputeSpec } from '../../../src/sandbox/internal/compute';
+import { ComputeSpec, SandboxError } from '../../../src/sandbox/internal/compute';
+import { parseSecrets } from '../../../src/secrets';
 import { CmdId } from '../../../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 
@@ -106,11 +107,13 @@ describe('aws microvm compute', () => {
       image.tagging,
       compute['microvms'],
       compute['sts'],
+      compute['s3'],
     ].forEach((client) => {
       (client as unknown as Client).send = send;
     });
     jest.spyOn(compute['image']['s3'].config, 'region').mockResolvedValue('us-east-1');
     jest.spyOn(compute['microvms'].config, 'region').mockResolvedValue('us-east-1');
+    jest.spyOn(compute['s3'].config, 'region').mockResolvedValue('us-east-1');
     jest
       .spyOn(compute['environment'].images, 'pullImage')
       .mockReturnValue(of({ Image: 'alpine', ImageUri: IMAGE_URI }));
@@ -592,6 +595,247 @@ describe('aws microvm compute', () => {
       const { compute } = setup({ ListManagedMicrovmImageVersionsCommand: () => ({ items: [] }) });
 
       await expect(create(compute)).rejects.toThrow('AWS has no base image for X86_64');
+    });
+  });
+
+  describe('putSecret', () => {
+    // What it wrote to the sandbox's .env, last.
+    const env = (sent: Sent[]): Record<string, unknown> | undefined =>
+      sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env')).pop()?.input;
+    const stored = (text: string, ETag: string) => ({ Body: { transformToString: async () => text }, ETag });
+
+    it('writes a new .env beside the sandbox, only where there still is none', async () => {
+      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', 'abc');
+
+      expect(env(sent)).toMatchObject({ Key: 'sandbox-box/.env', Body: 'TOKEN="abc"\n', IfNoneMatch: '*' });
+      expect(env(sent)).not.toHaveProperty('IfMatch');
+    });
+
+    it('tags what it writes with its meta, under the meta prefix, and with no tags without', async () => {
+      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', 'abc', { meta: { sub: 'github:1', by: 'a b' } });
+      expect([...new URLSearchParams(env(sent)!.Tagging as string)]).toEqual([
+        ['run.rowdy.meta.sub', 'github:1'],
+        ['run.rowdy.meta.by', 'a b'],
+      ]);
+
+      await compute.putSecret('TOKEN', 'def', { meta: {} });
+      expect(env(sent)).not.toHaveProperty('Tagging');
+    });
+
+    it('keeps the others and replaces its own, only over the file it read', async () => {
+      const { compute, sent } = setup({ GetObjectCommand: () => stored('A="1"\nTOKEN="old"\n', '"e1"') });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', 'new');
+
+      expect(env(sent)).toMatchObject({ Body: 'A="1"\nTOKEN="new"\n', IfMatch: '"e1"' });
+      expect(env(sent)).not.toHaveProperty('IfNoneMatch');
+    });
+
+    it('removes one put as null, keeping the others, only over the file it read', async () => {
+      const { compute, sent } = setup({ GetObjectCommand: () => stored('A="1"\nTOKEN="old"\n', '"e1"') });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', null);
+
+      expect(env(sent)).toMatchObject({ Body: 'A="1"\n', IfMatch: '"e1"' });
+    });
+
+    it('writes no line for one put as null where there was none', async () => {
+      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', null);
+
+      expect(env(sent)).toMatchObject({ Body: '', IfNoneMatch: '*' });
+    });
+
+    it('stores any value so it reads back as it went in', async () => {
+      const value = 'line one\nline "two" # not a comment = still the value \\ and \'quotes\'';
+      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', value);
+
+      expect(parseSecrets(env(sent)!.Body as string)).toEqual({ TOKEN: value });
+    });
+
+    it('reads again and writes again when another write came first', async () => {
+      const reads = [stored('A="1"\n', '"e1"'), stored('A="1"\nB="2"\n', '"e2"')];
+      const writes = [
+        Object.assign(new Error('changed'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } }),
+      ];
+      const { compute, sent } = setup({
+        GetObjectCommand: () => reads.shift(),
+        PutObjectCommand: ({ Key }) => {
+          if (!`${Key}`.endsWith('/.env')) return {};
+          const error = writes.shift();
+          if (error) throw error;
+          return {};
+        },
+      });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', 'abc');
+
+      expect(
+        sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env'))
+      ).toHaveLength(2);
+      expect(env(sent)).toMatchObject({ Body: 'A="1"\nB="2"\nTOKEN="abc"\n', IfMatch: '"e2"' });
+    });
+
+    it('rejects, writing once, when S3 refuses for any other reason', async () => {
+      const { compute, sent } = setup({
+        GetObjectCommand: () => Promise.reject(missing('NoSuchKey')),
+        PutObjectCommand: ({ Key }) =>
+          `${Key}`.endsWith('/.env')
+            ? Promise.reject(
+                Object.assign(new Error('no'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } })
+              )
+            : {},
+      });
+      await create(compute);
+
+      await expect(compute.putSecret('TOKEN', 'abc')).rejects.toMatchObject({ name: 'AccessDenied' });
+      expect(
+        sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env'))
+      ).toHaveLength(1);
+    });
+
+    it.each(['1TOKEN', 'MY-TOKEN', 'A B', '', '__proto__'])(
+      'refuses %p, which is no dotenv name, writing nothing',
+      async (name) => {
+        const { compute, sent } = setup();
+        await create(compute);
+
+        await expect(compute.putSecret(name, 'abc')).rejects.toBeInstanceOf(SandboxError);
+        expect(env(sent)).toBeUndefined();
+      }
+    );
+  });
+
+  describe('getSecrets', () => {
+    const stored = (text: string) => ({ Body: { transformToString: async () => text }, ETag: '"e1"' });
+    // The sandbox's bucket, there already.
+    const bucket = {
+      ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+      GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+    };
+
+    it("reads every secret from the sandbox's .env", async () => {
+      const { compute, sent } = setup({ ...bucket, GetObjectCommand: () => stored('A="1"\nTOKEN="line\\nbreak"\n') });
+      await create(compute);
+
+      await expect(compute.getSecrets()).resolves.toEqual({ A: '1', TOKEN: 'line\nbreak' });
+      expect(sent.filter(({ name }) => name === 'GetObjectCommand').pop()?.input).toMatchObject({
+        Key: 'sandbox-box/.env',
+      });
+    });
+
+    it('is none without a .env', async () => {
+      const { compute } = setup({ ...bucket, GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
+      await create(compute);
+
+      await expect(compute.getSecrets()).resolves.toEqual({});
+    });
+
+    it('is none without a sandbox bucket, and makes none', async () => {
+      const { compute, sent } = setup();
+      await create(compute);
+      const before = sent.length;
+
+      await expect(compute.getSecrets()).resolves.toEqual({});
+      expect(names(sent.slice(before))).toEqual(['ListBucketsCommand']);
+    });
+
+    it('reads them once, and gives a copy each time', async () => {
+      const { compute, sent } = setup({ ...bucket, GetObjectCommand: () => stored('TOKEN="abc"\n') });
+      await create(compute);
+
+      const first = await compute.getSecrets();
+      first.TOKEN = 'changed';
+
+      await expect(compute.getSecrets()).resolves.toEqual({ TOKEN: 'abc' });
+      expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(1);
+    });
+
+    it('has what putSecret wrote, without reading it again', async () => {
+      // S3's .env, as last written.
+      let file = 'A="1"\nTOKEN="old"\n';
+      const { compute, sent } = setup({
+        ...bucket,
+        GetObjectCommand: () => stored(file),
+        PutObjectCommand: ({ Key, Body }) => {
+          if (`${Key}`.endsWith('/.env')) file = Body as string;
+          return {};
+        },
+      });
+      await create(compute);
+
+      await compute.putSecret('TOKEN', 'new');
+      await compute.putSecret('A', null);
+
+      const reads = names(sent).filter((name) => name === 'GetObjectCommand').length;
+      await expect(compute.getSecrets()).resolves.toEqual({ TOKEN: 'new' });
+      expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(reads);
+    });
+
+    it('rejects when S3 refuses for any other reason', async () => {
+      const { compute } = setup({ ...bucket, GetObjectCommand: () => Promise.reject(missing('AccessDenied')) });
+      await create(compute);
+
+      await expect(compute.getSecrets()).rejects.toMatchObject({ name: 'AccessDenied' });
+    });
+  });
+
+  describe('listSecrets', () => {
+    it('is the names of its secrets, never their values', async () => {
+      const { compute } = setup({
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: () => ({ Body: { transformToString: async () => 'A="1"\nTOKEN="abc"\n' }, ETag: '"e1"' }),
+      });
+      await create(compute);
+
+      await expect(compute.listSecrets()).resolves.toEqual(['A', 'TOKEN']);
+    });
+
+    it('is none without a .env', async () => {
+      const { compute } = setup();
+      await create(compute);
+
+      await expect(compute.listSecrets()).resolves.toEqual([]);
+    });
+  });
+
+  describe('getSecret', () => {
+    it('is the one secret by its name, or undefined', async () => {
+      const { compute } = setup({
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: () => ({ Body: { transformToString: async () => 'TOKEN="abc"\n' }, ETag: '"e1"' }),
+      });
+      await create(compute);
+
+      await expect(compute.getSecret('TOKEN')).resolves.toBe('abc');
+      await expect(compute.getSecret('OTHER')).resolves.toBeUndefined();
+    });
+
+    it.each(['constructor', 'toString', '__proto__'])('is undefined for %p, which every object has', async (name) => {
+      const { compute } = setup({
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: () => ({ Body: { transformToString: async () => 'TOKEN="abc"\n' }, ETag: '"e1"' }),
+      });
+      await create(compute);
+
+      await expect(compute.getSecret(name)).resolves.toBeUndefined();
     });
   });
 
@@ -1179,9 +1423,51 @@ describe('aws microvm compute', () => {
       expect(fetch).toHaveBeenCalledWith(`https://vm.example${EXEC_PATH}`, {
         method: 'POST',
         headers: { 'X-aws-proxy-auth': 'token', 'X-aws-proxy-port': `${HOOKS_PORT}` },
-        body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec: EVENT }),
+        body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec: { ...EVENT, env: {} } }),
         signal: expect.any(AbortSignal),
       });
+    });
+
+    it("runs the command with its sandbox's secrets, under its own env", async () => {
+      const { compute, fetch } = running({
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: ({ Key }) =>
+          Key === 'sandbox-box/.env'
+            ? { Body: { transformToString: async () => 'TOKEN="secret"\nMODE="secret-mode"\n' }, ETag: '"e1"' }
+            : Promise.reject(missing('NoSuchKey')),
+      });
+
+      await compute
+        .exec({ ...EVENT, env: { MODE: 'mine', OTHER: 'x' } }, new AbortController().signal)
+        .then((exec) => exec.wait());
+
+      const { spec } = JSON.parse((fetch.mock.calls[0]?.[1] as RequestInit).body as string);
+      expect(spec.env).toEqual({ TOKEN: 'secret', MODE: 'mine', OTHER: 'x' });
+    });
+
+    it('reads its secrets once for every command', async () => {
+      const { compute, sent } = running({
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: () => ({ Body: { transformToString: async () => 'TOKEN="secret"\n' }, ETag: '"e1"' }),
+      });
+
+      await run(compute);
+      await run(compute);
+
+      expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(1);
+    });
+
+    it('runs nothing when its secrets cannot be read', async () => {
+      const { compute, fetch } = running({
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: () => Promise.reject(missing('AccessDenied')),
+      });
+
+      await expect(compute.exec(EVENT, new AbortController().signal)).rejects.toMatchObject({ name: 'AccessDenied' });
+      expect(fetch).not.toHaveBeenCalled();
     });
 
     it('rejects when rowdy refuses the command', async () => {

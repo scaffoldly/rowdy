@@ -19,6 +19,7 @@ import type {
   SandboxMetadata,
   SandboxOptions,
   AwsOptions,
+  SecretOptions,
   SandboxUrl,
   UrlOptions,
 } from '..';
@@ -791,6 +792,28 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         map((metadata) => this.update(metadata))
       )
     ).catch((error) => {
+      throw humanize(error);
+    });
+  }
+
+  // A secret's value never reaches a log.
+  @Redact({
+    args: (name: string, value: string | null) => [name, value === null ? '[deleted]' : `(${value.length} chars)`],
+  })
+  async putSecret(name: string, value: string | null, options?: SecretOptions): Promise<void> {
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, this.environment.signal])
+      : this.environment.signal;
+    return this.compute.putSecret(name, value, { ...options, signal }).catch((error) => {
+      throw humanize(error);
+    });
+  }
+
+  async listSecrets(options?: SecretOptions): Promise<string[]> {
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, this.environment.signal])
+      : this.environment.signal;
+    return this.compute.listSecrets({ ...options, signal }).catch((error) => {
       throw humanize(error);
     });
   }
