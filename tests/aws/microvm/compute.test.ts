@@ -1,14 +1,15 @@
 import { createHash } from 'crypto';
 import { strFromU8, unzipSync } from 'fflate';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import { CdkInstrumentation, Logger } from '../../../src/log';
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { ExecFinished } from '../../../src/api/types';
 import { MicrovmCompute, MicrovmRuntime, POLL, TERMINATE_POLL } from '../../../src/aws/microvm/compute';
 import { EXEC_STREAM, execFrame } from '../../../src/proxy/shell';
 import { EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT } from '../../../src/aws/microvm';
 import { ComputeSpec, SandboxError } from '../../../src/sandbox/internal/compute';
-import { parseSecrets } from '../../../src/secrets';
+import type { SandboxPayload } from '../../../src/sandbox';
 import { CmdId } from '../../../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 
@@ -63,6 +64,8 @@ describe('aws microvm compute', () => {
       CreateBucketCommand: () => ({}),
       HeadObjectCommand: () => Promise.reject(missing('NotFound')),
       PutObjectCommand: () => ({}),
+      // No payload yet.
+      GetObjectCommand: () => Promise.reject(missing('NoSuchKey')),
       GetCallerIdentityCommand: () => ({ Account: '123456789012' }),
       CreateLogGroupCommand: () => ({}),
       CreateRoleCommand: () => Promise.reject(missing('EntityAlreadyExistsException')),
@@ -123,7 +126,11 @@ describe('aws microvm compute', () => {
   const input = (sent: Sent[], name: string): Record<string, unknown> => sent.find((s) => s.name === name)!.input;
   const names = (sent: Sent[]): string[] => sent.map(({ name }) => name);
   const dockerfile = (sent: Sent[]): string =>
-    strFromU8(unzipSync(input(sent, 'PutObjectCommand').Body as Uint8Array).Dockerfile!);
+    strFromU8(
+      unzipSync(
+        sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input.Body as Uint8Array
+      ).Dockerfile!
+    );
   const create = (compute: MicrovmCompute): Promise<MicrovmCompute> =>
     compute.create(SPEC, new AbortController().signal);
 
@@ -256,7 +263,9 @@ describe('aws microvm compute', () => {
 
       await create(compute);
 
-      expect(input(sent, 'PutObjectCommand')).toMatchObject({ Key: `sandbox-box/${IMAGE_URI}.zip` });
+      expect(sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input).toMatchObject(
+        { Key: `sandbox-box/${IMAGE_URI}.zip` }
+      );
     });
 
     it('configures the image', async () => {
@@ -264,14 +273,15 @@ describe('aws microvm compute', () => {
 
       await create(compute);
 
-      const { Bucket } = input(sent, 'PutObjectCommand');
+      const { Bucket } = sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input;
       expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({
         name: 'sandbox-box',
         buildRoleArn: ROLE_ARN,
         cpuConfigurations: [{ architecture: 'X86_64' }],
         additionalOsCapabilities: ['ALL'],
         resources: [{ minimumMemoryInMiB: 1024 }],
-        environmentVariables: { A: 'b' },
+        // Its env is its VM's, in its payload, never its image's.
+        environmentVariables: {},
         hooks: { port: HOOKS_PORT },
         codeArtifact: { uri: `s3://${Bucket}/sandbox-box/${IMAGE_URI}.zip` },
       });
@@ -289,7 +299,8 @@ describe('aws microvm compute', () => {
     const md5 = async (): Promise<string> => {
       const { compute, sent } = setup();
       await create(compute);
-      const body = input(sent, 'PutObjectCommand').Body as Uint8Array;
+      const body = sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input
+        .Body as Uint8Array;
       return `"${createHash('md5').update(body).digest('hex')}"`;
     };
 
@@ -351,7 +362,9 @@ describe('aws microvm compute', () => {
 
       await create(compute);
 
-      expect(names(sent)).not.toContain('PutObjectCommand');
+      expect(sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('.zip'))).toEqual(
+        []
+      );
       expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
       expect(names(sent)).not.toContain('UpdateMicrovmImageCommand');
     });
@@ -489,7 +502,7 @@ describe('aws microvm compute', () => {
         Principal: { Service: 'lambda.amazonaws.com' },
         Action: ['sts:AssumeRole', 'sts:TagSession'],
       });
-      const { Bucket } = input(sent, 'PutObjectCommand');
+      const { Bucket } = sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input;
       const { Statement } = JSON.parse(`${input(sent, 'PutRolePolicyCommand').PolicyDocument}`);
       expect(Statement[0]).toMatchObject({ Resource: `arn:aws:s3:::${Bucket}/sandbox-box/${IMAGE_URI}.zip` });
       expect(Statement[3]).toMatchObject({
@@ -598,244 +611,367 @@ describe('aws microvm compute', () => {
     });
   });
 
-  describe('putSecret', () => {
-    // What it wrote to the sandbox's .env, last.
-    const env = (sent: Sent[]): Record<string, unknown> | undefined =>
-      sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env')).pop()?.input;
-    const stored = (text: string, ETag: string) => ({ Body: { transformToString: async () => text }, ETag });
-
-    it('writes a new .env beside the sandbox, only where there still is none', async () => {
-      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
-      await create(compute);
-
-      await compute.putSecret('TOKEN', 'abc');
-
-      expect(env(sent)).toMatchObject({ Key: 'sandbox-box/.env', Body: 'TOKEN="abc"\n', IfNoneMatch: '*' });
-      expect(env(sent)).not.toHaveProperty('IfMatch');
+  describe('payload', () => {
+    const PAYLOAD = 'sandbox-box/payload.json';
+    // What it wrote to the sandbox's payload, last.
+    const written = (sent: Sent[]): Record<string, unknown> | undefined =>
+      sent.filter(({ name, input }) => name === 'PutObjectCommand' && input.Key === PAYLOAD).pop()?.input;
+    const stored = (payload: object, ETag = '"e1"') => ({
+      Body: { transformToString: async () => JSON.stringify(payload) },
+      ETag,
     });
-
-    it('tags what it writes with its meta, under the meta prefix, and with no tags without', async () => {
-      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
-      await create(compute);
-
-      await compute.putSecret('TOKEN', 'abc', { meta: { sub: 'github:1', by: 'a b' } });
-      expect([...new URLSearchParams(env(sent)!.Tagging as string)]).toEqual([
-        ['run.rowdy.meta.sub', 'github:1'],
-        ['run.rowdy.meta.by', 'a b'],
-      ]);
-
-      await compute.putSecret('TOKEN', 'def', { meta: {} });
-      expect(env(sent)).not.toHaveProperty('Tagging');
-    });
-
-    it('keeps the others and replaces its own, only over the file it read', async () => {
-      const { compute, sent } = setup({ GetObjectCommand: () => stored('A="1"\nTOKEN="old"\n', '"e1"') });
-      await create(compute);
-
-      await compute.putSecret('TOKEN', 'new');
-
-      expect(env(sent)).toMatchObject({ Body: 'A="1"\nTOKEN="new"\n', IfMatch: '"e1"' });
-      expect(env(sent)).not.toHaveProperty('IfNoneMatch');
-    });
-
-    it('removes one put as null, keeping the others, only over the file it read', async () => {
-      const { compute, sent } = setup({ GetObjectCommand: () => stored('A="1"\nTOKEN="old"\n', '"e1"') });
-      await create(compute);
-
-      await compute.putSecret('TOKEN', null);
-
-      expect(env(sent)).toMatchObject({ Body: 'A="1"\n', IfMatch: '"e1"' });
-    });
-
-    it('writes no line for one put as null where there was none', async () => {
-      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
-      await create(compute);
-
-      await compute.putSecret('TOKEN', null);
-
-      expect(env(sent)).toMatchObject({ Body: '', IfNoneMatch: '*' });
-    });
-
-    it('stores any value so it reads back as it went in', async () => {
-      const value = 'line one\nline "two" # not a comment = still the value \\ and \'quotes\'';
-      const { compute, sent } = setup({ GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
-      await create(compute);
-
-      await compute.putSecret('TOKEN', value);
-
-      expect(parseSecrets(env(sent)!.Body as string)).toEqual({ TOKEN: value });
-    });
-
-    it('reads again and writes again when another write came first', async () => {
-      const reads = [stored('A="1"\n', '"e1"'), stored('A="1"\nB="2"\n', '"e2"')];
-      const writes = [
-        Object.assign(new Error('changed'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } }),
-      ];
-      const { compute, sent } = setup({
-        GetObjectCommand: () => reads.shift(),
-        PutObjectCommand: ({ Key }) => {
-          if (!`${Key}`.endsWith('/.env')) return {};
-          const error = writes.shift();
-          if (error) throw error;
-          return {};
-        },
+    // The first payload onPayload calls back with.
+    const current = (compute: MicrovmCompute): Promise<SandboxPayload> =>
+      new Promise((resolve, reject) => {
+        const off = compute.onPayload({}, async (payload) => {
+          off();
+          if (payload instanceof Error) reject(payload);
+          else resolve(payload);
+        });
+        setTimeout(() => reject(new Error('no payload')), 1000);
       });
-      await create(compute);
 
-      await compute.putSecret('TOKEN', 'abc');
+    describe('create', () => {
+      it('writes its env to its payload, not its image, keeping the secrets there, only over what it read', async () => {
+        const { compute, sent } = setup({
+          GetObjectCommand: () => stored({ env: { OLD: '1' }, secrets: { TOKEN: 's' } }),
+        });
 
-      expect(
-        sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env'))
-      ).toHaveLength(2);
-      expect(env(sent)).toMatchObject({ Body: 'A="1"\nB="2"\nTOKEN="abc"\n', IfMatch: '"e2"' });
-    });
+        await create(compute);
 
-    it('rejects, writing once, when S3 refuses for any other reason', async () => {
-      const { compute, sent } = setup({
-        GetObjectCommand: () => Promise.reject(missing('NoSuchKey')),
-        PutObjectCommand: ({ Key }) =>
-          `${Key}`.endsWith('/.env')
-            ? Promise.reject(
-                Object.assign(new Error('no'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } })
-              )
-            : {},
+        expect(JSON.parse(written(sent)!.Body as string)).toEqual({ env: { A: 'b' }, secrets: { TOKEN: 's' } });
+        expect(written(sent)).toMatchObject({ ContentType: 'application/json', IfMatch: '"e1"' });
+        expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({ environmentVariables: {} });
       });
-      await create(compute);
 
-      await expect(compute.putSecret('TOKEN', 'abc')).rejects.toMatchObject({ name: 'AccessDenied' });
-      expect(
-        sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env'))
-      ).toHaveLength(1);
+      it('starts its VM with its payload as its run hook payload', async () => {
+        const { compute, sent } = setup({ GetObjectCommand: () => stored({ secrets: { TOKEN: 's' } }) });
+
+        await create(compute);
+
+        expect(JSON.parse(input(sent, 'RunMicrovmCommand').runHookPayload as string)).toEqual({
+          env: { A: 'b' },
+          secrets: { TOKEN: 's' },
+        });
+      });
+
+      it('refuses env and secrets past what a run hook takes, starting nothing', async () => {
+        const { compute, sent } = setup({ GetObjectCommand: () => stored({ secrets: { BIG: 'x'.repeat(16_384) } }) });
+
+        await expect(create(compute)).rejects.toThrow(/at most 16384 bytes as JSON/);
+        expect(written(sent)).toBeUndefined();
+        expect(names(sent)).not.toContain('RunMicrovmCommand');
+      });
     });
 
-    it.each(['1TOKEN', 'MY-TOKEN', 'A B', '', '__proto__'])(
-      'refuses %p, which is no dotenv name, writing nothing',
-      async (name) => {
+    describe('putSecret', () => {
+      it('keeps the env and the others, replaces its own, and removes one put as null, over what it read', async () => {
+        // S3's payload, as last written.
+        let file = JSON.stringify({ env: { A: 'b' }, secrets: { KEEP: '1', TOKEN: 'old', GONE: 'x' } });
+        const { compute, sent } = setup({
+          GetObjectCommand: () => ({ Body: { transformToString: async () => file }, ETag: '"e1"' }),
+          PutObjectCommand: ({ Key, Body }) => {
+            if (Key === PAYLOAD) file = Body as string;
+            return {};
+          },
+        });
+        await create(compute);
+
+        await compute.putSecret('TOKEN', 'new');
+        await compute.putSecret('GONE', null);
+
+        expect(JSON.parse(file)).toEqual({ env: { A: 'b' }, secrets: { KEEP: '1', TOKEN: 'new' } });
+        expect(written(sent)).toMatchObject({ Key: PAYLOAD, IfMatch: '"e1"' });
+      });
+
+      it('writes only where there is still none, when there was none', async () => {
+        const { compute, sent } = setup();
+
+        await create(compute);
+
+        expect(written(sent)).toMatchObject({ IfNoneMatch: '*' });
+        expect(written(sent)).not.toHaveProperty('IfMatch');
+      });
+
+      it('reads again and writes again when another write came first', async () => {
+        const reads = [
+          stored({ env: {}, secrets: { A: '1' } }),
+          stored({ env: {}, secrets: { A: '1', B: '2' } }, '"e2"'),
+        ];
+        const writes = [
+          Object.assign(new Error('changed'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } }),
+        ];
+        const { compute, sent } = setup();
+        await create(compute);
+        compute['payload$'].next(undefined);
+        const send = compute['s3'].send.bind(compute['s3']);
+        compute['s3'].send = (async (command: { constructor: { name: string }; input: Record<string, unknown> }) => {
+          if (command.constructor.name === 'GetObjectCommand') {
+            sent.push({ name: 'GetObjectCommand', input: command.input });
+            return reads.shift();
+          }
+          if (command.constructor.name === 'PutObjectCommand') {
+            sent.push({ name: 'PutObjectCommand', input: command.input });
+            const error = writes.shift();
+            if (error) throw error;
+            return {};
+          }
+          return send(command as never);
+        }) as typeof send;
+
+        await compute.putSecret('TOKEN', 'abc');
+
+        expect(JSON.parse(written(sent)!.Body as string).secrets).toEqual({ A: '1', B: '2', TOKEN: 'abc' });
+        expect(written(sent)).toMatchObject({ IfMatch: '"e2"' });
+      });
+
+      it('tags what it writes with its meta, under the meta prefix, and with no tags without', async () => {
         const { compute, sent } = setup();
         await create(compute);
 
+        await compute.putSecret('TOKEN', 'abc', { meta: { sub: 'github:1', by: 'a b' } });
+        expect([...new URLSearchParams(written(sent)!.Tagging as string)]).toEqual([
+          ['run.rowdy.meta.sub', 'github:1'],
+          ['run.rowdy.meta.by', 'a b'],
+        ]);
+
+        await compute.putSecret('TOKEN', 'def', { meta: {} });
+        expect(written(sent)).not.toHaveProperty('Tagging');
+      });
+
+      it('refuses one that would take its payload past what a run hook takes, writing nothing', async () => {
+        const { compute, sent } = setup();
+        await create(compute);
+        const before = sent.length;
+
+        await expect(compute.putSecret('BIG', 'x'.repeat(16_384))).rejects.toThrow(/at most 16384 bytes/);
+        expect(names(sent.slice(before))).not.toContain('PutObjectCommand');
+      });
+
+      it.each(['1TOKEN', 'MY-TOKEN', 'A B', '', '__proto__'])('refuses %p, which is no variable name', async (name) => {
+        const { compute, sent } = setup();
+        await create(compute);
+        const before = sent.length;
+
         await expect(compute.putSecret(name, 'abc')).rejects.toBeInstanceOf(SandboxError);
-        expect(env(sent)).toBeUndefined();
-      }
-    );
-  });
-
-  describe('getSecrets', () => {
-    const stored = (text: string) => ({ Body: { transformToString: async () => text }, ETag: '"e1"' });
-    // The sandbox's bucket, there already.
-    const bucket = {
-      ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-      GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-    };
-
-    it("reads every secret from the sandbox's .env", async () => {
-      const { compute, sent } = setup({ ...bucket, GetObjectCommand: () => stored('A="1"\nTOKEN="line\\nbreak"\n') });
-      await create(compute);
-
-      await expect(compute.getSecrets()).resolves.toEqual({ A: '1', TOKEN: 'line\nbreak' });
-      expect(sent.filter(({ name }) => name === 'GetObjectCommand').pop()?.input).toMatchObject({
-        Key: 'sandbox-box/.env',
+        expect(names(sent.slice(before))).not.toContain('PutObjectCommand');
       });
     });
 
-    it('is none without a .env', async () => {
-      const { compute } = setup({ ...bucket, GetObjectCommand: () => Promise.reject(missing('NoSuchKey')) });
+    describe('onPayload and listSecrets', () => {
+      it('calls back at once with what it has, then with each change through it, until called off', async () => {
+        // S3's payload, as last written.
+        let file: string | undefined;
+        const { compute } = setup({
+          GetObjectCommand: () =>
+            file === undefined
+              ? Promise.reject(missing('NoSuchKey'))
+              : { Body: { transformToString: async () => file }, ETag: '"e1"' },
+          PutObjectCommand: ({ Key, Body }) => {
+            if (Key === PAYLOAD) file = Body as string;
+            return {};
+          },
+        });
+        await create(compute);
+        const seen: (SandboxPayload | Error)[] = [];
+
+        const off = compute.onPayload({}, async (payload) => {
+          seen.push(payload);
+        });
+        await new Promise(setImmediate);
+        await compute.putSecret('TOKEN', 'abc');
+        off();
+        await compute.putSecret('LATER', 'x');
+
+        expect(seen.map((payload) => JSON.parse(JSON.stringify(payload)))).toEqual([
+          { env: { A: 'b' }, secrets: {} },
+          { env: { A: 'b' }, secrets: { TOKEN: 'abc' } },
+        ]);
+        await expect(compute.listSecrets()).resolves.toEqual(['TOKEN', 'LATER']);
+      });
+
+      it('stops when its signal aborts', async () => {
+        const { compute } = setup();
+        await create(compute);
+        const controller = new AbortController();
+        const seen: (SandboxPayload | Error)[] = [];
+
+        compute.onPayload({ signal: controller.signal }, async (payload) => {
+          seen.push(payload);
+        });
+        await new Promise(setImmediate);
+        controller.abort();
+        await compute.putSecret('TOKEN', 'abc');
+
+        expect(seen).toHaveLength(1);
+      });
+
+      it('calls back with the error of a read that fails, then with nothing', async () => {
+        const { compute } = setup();
+        await create(compute);
+        compute['payload$'].next(undefined);
+        jest
+          .spyOn(compute as unknown as { readPayload: () => unknown }, 'readPayload')
+          .mockReturnValue(throwError(() => missing('AccessDenied')));
+        const seen: (SandboxPayload | Error)[] = [];
+
+        compute.onPayload({}, async (payload) => {
+          seen.push(payload);
+        });
+        await new Promise(setImmediate);
+        compute['payload$'].next({ env: {}, secrets: { LATER: 'x' } });
+        await new Promise(setImmediate);
+
+        expect(seen).toHaveLength(1);
+        expect(seen[0]).toMatchObject({ name: 'AccessDenied' });
+      });
+
+      it('calls back one at a time, each once the one before has settled, past one that rejects', async () => {
+        const { compute } = setup();
+        await create(compute);
+        const order: string[] = [];
+        let first = true;
+
+        compute.onPayload({}, async (payload) => {
+          const secrets = Object.keys((payload as SandboxPayload).secrets).join(',');
+          order.push(`start ${secrets}`);
+          if (first) {
+            first = false;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            order.push(`end ${secrets}`);
+            throw new Error('callback failed');
+          }
+          order.push(`end ${secrets}`);
+        });
+        await new Promise(setImmediate);
+        compute['payload$'].next({ env: {}, secrets: { NEXT: 'x' } });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        expect(order).toEqual(['start ', 'end ', 'start NEXT', 'end NEXT']);
+      });
+
+      it('gives copies with no prototype, so no name finds what every object has', async () => {
+        const { compute } = setup();
+        await create(compute);
+
+        const payload = await current(compute);
+        payload.env.A = 'changed';
+
+        expect(payload.secrets.constructor).toBeUndefined();
+        expect(payload.env.toString).toBeUndefined();
+        expect((await current(compute)).env.A).toBe('b');
+      });
+
+      it('reads it from S3 once for a handle that wrote nothing', async () => {
+        const { compute, sent } = setup();
+        await create(compute);
+        compute['payload$'].next(undefined);
+        const send = compute['s3'].send.bind(compute['s3']);
+        compute['s3'].send = (async (command: { constructor: { name: string }; input: Record<string, unknown> }) => {
+          if (command.constructor.name === 'ListBucketsCommand') return { Buckets: [{ Name: 'rowdy-sandboxes-a' }] };
+          if (command.constructor.name === 'GetBucketTaggingCommand')
+            return { TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] };
+          if (command.constructor.name === 'GetObjectCommand') {
+            sent.push({ name: 'GetObjectCommand', input: command.input });
+            return stored({ env: { A: 'b' }, secrets: { TOKEN: 'line\nbreak' } });
+          }
+          return send(command as never);
+        }) as typeof send;
+        const before = sent.length;
+
+        await expect(current(compute)).resolves.toMatchObject({ secrets: { TOKEN: 'line\nbreak' } });
+        await expect(compute.listSecrets()).resolves.toEqual(['TOKEN']);
+        expect(sent.slice(before).filter(({ input }) => input.Key === PAYLOAD)).toHaveLength(1);
+      });
+
+      it('is none without a sandbox bucket, and makes none', async () => {
+        const { compute, sent } = setup();
+        await create(compute);
+        compute['payload$'].next(undefined);
+        const before = sent.length;
+
+        await expect(current(compute)).resolves.toMatchObject({ env: {}, secrets: {} });
+        expect(names(sent.slice(before))).toEqual(['ListBucketsCommand']);
+      });
+    });
+  });
+
+  describe('payload spans', () => {
+    const spans = new InMemorySpanExporter();
+    beforeAll(() =>
+      CdkInstrumentation.create({
+        tracerProvider: new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spans)] }),
+      })
+    );
+    afterAll(() => CdkInstrumentation.create({ tracerProvider: new BasicTracerProvider() }));
+    beforeEach(() => spans.reset());
+    const counted = async (name: string) => {
+      await new Promise(setImmediate);
+      return spans
+        .getFinishedSpans()
+        .filter((span) => span.name === name)
+        .map(({ attributes }) => [attributes['rowdy.payload.env.count'], attributes['rowdy.payload.secrets.count']]);
+    };
+
+    it('counts the env and secrets it writes and starts its VM with, never their values', async () => {
+      const { compute } = setup({
+        GetObjectCommand: () => ({
+          Body: { transformToString: async () => JSON.stringify({ secrets: { TOKEN: 'hunter2', OTHER: 'x' } }) },
+          ETag: '"e1"',
+        }),
+      });
+
       await create(compute);
 
-      await expect(compute.getSecrets()).resolves.toEqual({});
+      expect(await counted('MicrovmCompute.writePayload')).toEqual([[1, 2]]);
+      expect(await counted('MicrovmCompute.runVM')).toEqual([[1, 2]]);
+      expect(JSON.stringify(spans.getFinishedSpans().map(({ attributes }) => attributes))).not.toContain('hunter2');
     });
 
-    it('is none without a sandbox bucket, and makes none', async () => {
-      const { compute, sent } = setup();
-      await create(compute);
-      const before = sent.length;
-
-      await expect(compute.getSecrets()).resolves.toEqual({});
-      expect(names(sent.slice(before))).toEqual(['ListBucketsCommand']);
-    });
-
-    it('reads them once, and gives a copy each time', async () => {
-      const { compute, sent } = setup({ ...bucket, GetObjectCommand: () => stored('TOKEN="abc"\n') });
-      await create(compute);
-
-      const first = await compute.getSecrets();
-      first.TOKEN = 'changed';
-
-      await expect(compute.getSecrets()).resolves.toEqual({ TOKEN: 'abc' });
-      expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(1);
-    });
-
-    it('has what putSecret wrote, without reading it again', async () => {
-      // S3's .env, as last written.
-      let file = 'A="1"\nTOKEN="old"\n';
-      const { compute, sent } = setup({
-        ...bucket,
-        GetObjectCommand: () => stored(file),
+    it('counts what putSecret writes', async () => {
+      // S3's payload, as last written.
+      let file: string | undefined;
+      const { compute } = setup({
+        GetObjectCommand: () =>
+          file === undefined
+            ? Promise.reject(missing('NoSuchKey'))
+            : { Body: { transformToString: async () => file }, ETag: '"e1"' },
         PutObjectCommand: ({ Key, Body }) => {
-          if (`${Key}`.endsWith('/.env')) file = Body as string;
+          if (`${Key}`.endsWith('/payload.json')) file = Body as string;
           return {};
         },
       });
       await create(compute);
+      spans.reset();
 
-      await compute.putSecret('TOKEN', 'new');
-      await compute.putSecret('A', null);
+      await compute.putSecret('TOKEN', 'abc');
 
-      const reads = names(sent).filter((name) => name === 'GetObjectCommand').length;
-      await expect(compute.getSecrets()).resolves.toEqual({ TOKEN: 'new' });
-      expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(reads);
+      expect(await counted('MicrovmCompute.writePayload')).toEqual([[1, 1]]);
     });
 
-    it('rejects when S3 refuses for any other reason', async () => {
-      const { compute } = setup({ ...bucket, GetObjectCommand: () => Promise.reject(missing('AccessDenied')) });
-      await create(compute);
-
-      await expect(compute.getSecrets()).rejects.toMatchObject({ name: 'AccessDenied' });
-    });
-  });
-
-  describe('listSecrets', () => {
-    it('is the names of its secrets, never their values', async () => {
-      const { compute } = setup({
-        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-        GetObjectCommand: () => ({ Body: { transformToString: async () => 'A="1"\nTOKEN="abc"\n' }, ETag: '"e1"' }),
-      });
-      await create(compute);
-
-      await expect(compute.listSecrets()).resolves.toEqual(['A', 'TOKEN']);
-    });
-
-    it('is none without a .env', async () => {
+    it('counts what each callback is given, and names the error of a failed read', async () => {
       const { compute } = setup();
       await create(compute);
+      spans.reset();
 
-      await expect(compute.listSecrets()).resolves.toEqual([]);
-    });
-  });
-
-  describe('getSecret', () => {
-    it('is the one secret by its name, or undefined', async () => {
-      const { compute } = setup({
-        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-        GetObjectCommand: () => ({ Body: { transformToString: async () => 'TOKEN="abc"\n' }, ETag: '"e1"' }),
+      await new Promise<void>((resolve) => {
+        const off = compute.onPayload({}, async () => {
+          off();
+          resolve();
+        });
       });
-      await create(compute);
+      expect(await counted('MicrovmCompute.called')).toEqual([[1, 0]]);
 
-      await expect(compute.getSecret('TOKEN')).resolves.toBe('abc');
-      await expect(compute.getSecret('OTHER')).resolves.toBeUndefined();
-    });
-
-    it.each(['constructor', 'toString', '__proto__'])('is undefined for %p, which every object has', async (name) => {
-      const { compute } = setup({
-        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-        GetObjectCommand: () => ({ Body: { transformToString: async () => 'TOKEN="abc"\n' }, ETag: '"e1"' }),
-      });
-      await create(compute);
-
-      await expect(compute.getSecret(name)).resolves.toBeUndefined();
+      compute['payload$'].next(undefined);
+      jest
+        .spyOn(compute as unknown as { readPayload: () => unknown }, 'readPayload')
+        .mockReturnValue(throwError(() => missing('AccessDenied')));
+      spans.reset();
+      await new Promise<void>((resolve) => compute.onPayload({}, async () => resolve()));
+      await new Promise(setImmediate);
+      expect(
+        spans.getFinishedSpans().find(({ name }) => name === 'MicrovmCompute.called')?.attributes['rowdy.payload.error']
+      ).toBe('AccessDenied');
     });
   });
 
@@ -862,7 +998,9 @@ describe('aws microvm compute', () => {
       await create(compute);
 
       expect(names(sent)).not.toContain('CreateBucketCommand');
-      expect(input(sent, 'PutObjectCommand')).toMatchObject({ Bucket: 'rowdy-sandboxes-b' });
+      expect(sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input).toMatchObject(
+        { Bucket: 'rowdy-sandboxes-b' }
+      );
     });
 
     it('takes the first by name when several match', async () => {
@@ -873,7 +1011,9 @@ describe('aws microvm compute', () => {
 
       await create(compute);
 
-      expect(input(sent, 'PutObjectCommand')).toMatchObject({ Bucket: 'rowdy-sandboxes-a' });
+      expect(sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.endsWith('.zip'))!.input).toMatchObject(
+        { Bucket: 'rowdy-sandboxes-a' }
+      );
     });
 
     it('ignores a bucket owned by something else', async () => {
@@ -1423,51 +1563,9 @@ describe('aws microvm compute', () => {
       expect(fetch).toHaveBeenCalledWith(`https://vm.example${EXEC_PATH}`, {
         method: 'POST',
         headers: { 'X-aws-proxy-auth': 'token', 'X-aws-proxy-port': `${HOOKS_PORT}` },
-        body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec: { ...EVENT, env: {} } }),
+        body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec: EVENT }),
         signal: expect.any(AbortSignal),
       });
-    });
-
-    it("runs the command with its sandbox's secrets, under its own env", async () => {
-      const { compute, fetch } = running({
-        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-        GetObjectCommand: ({ Key }) =>
-          Key === 'sandbox-box/.env'
-            ? { Body: { transformToString: async () => 'TOKEN="secret"\nMODE="secret-mode"\n' }, ETag: '"e1"' }
-            : Promise.reject(missing('NoSuchKey')),
-      });
-
-      await compute
-        .exec({ ...EVENT, env: { MODE: 'mine', OTHER: 'x' } }, new AbortController().signal)
-        .then((exec) => exec.wait());
-
-      const { spec } = JSON.parse((fetch.mock.calls[0]?.[1] as RequestInit).body as string);
-      expect(spec.env).toEqual({ TOKEN: 'secret', MODE: 'mine', OTHER: 'x' });
-    });
-
-    it('reads its secrets once for every command', async () => {
-      const { compute, sent } = running({
-        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-        GetObjectCommand: () => ({ Body: { transformToString: async () => 'TOKEN="secret"\n' }, ETag: '"e1"' }),
-      });
-
-      await run(compute);
-      await run(compute);
-
-      expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(1);
-    });
-
-    it('runs nothing when its secrets cannot be read', async () => {
-      const { compute, fetch } = running({
-        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
-        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
-        GetObjectCommand: () => Promise.reject(missing('AccessDenied')),
-      });
-
-      await expect(compute.exec(EVENT, new AbortController().signal)).rejects.toMatchObject({ name: 'AccessDenied' });
-      expect(fetch).not.toHaveBeenCalled();
     });
 
     it('rejects when rowdy refuses the command', async () => {

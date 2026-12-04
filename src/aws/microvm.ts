@@ -7,6 +7,7 @@ import { catchError, defer, from, map, NEVER, Observable, of } from 'rxjs';
 import { buffer, text } from 'stream/consumers';
 import { CRI } from '@scaffoldly/rowdy-grpc';
 import type { Environment } from '../environment';
+import type { SandboxPayload } from '../sandbox';
 import { runtimeLog as root } from '../runtime-log';
 import { Chunk, Pipeline, Proxy, Request, Response, Result } from '../pipeline';
 import { EXEC_CONTENT_TYPE, EXEC_STREAM, execFrame, ShellProxy, ShellRequest, ShellResponse } from '../proxy/shell';
@@ -23,6 +24,8 @@ const HOOKS: ReadonlySet<string> = new Set(['ready', 'validate', 'run']);
 
 export class MicrovmPipeline extends Pipeline {
   public readonly imageArn: string | undefined = process.env.AWS_LAMBDA_MICROVM_IMAGE_ARN;
+  /** What the run hook's payload gave every command: its env under its secrets, as tunneld has them. Its own env overrides both. */
+  public runEnv: Record<string, string> = {};
 
   constructor(
     environment: Environment,
@@ -93,6 +96,31 @@ export class MicrovmRequest extends Request<MicrovmPipeline> {
     if (files) {
       return of(new MicrovmFileProxy(this.pipeline, this, files));
     }
+    if (this.hook === 'run') {
+      return from(text(this.req)).pipe(
+        map((body) => {
+          // As rowdy's RunMicrovm sends it, `{ env, secrets }`, string values only. Anything else starts it with
+          // neither, never refused: a VM another tool started still runs. Never logged: it holds secrets.
+          try {
+            const parsed: unknown = body ? JSON.parse(body) : {};
+            // In AWS's documented envelope, `{ microvmId, runHookPayload }`, as a string; a bare body is taken too.
+            const enveloped = (parsed as { runHookPayload?: unknown } | null)?.runHookPayload;
+            const payload: unknown = typeof enveloped === 'string' ? JSON.parse(enveloped) : parsed;
+            const { env, secrets } = (payload && typeof payload === 'object' ? payload : {}) as Partial<SandboxPayload>;
+            this.pipeline.runEnv = Object.fromEntries(
+              [env, secrets].flatMap((values) =>
+                Object.entries(values && typeof values === 'object' ? values : {}).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === 'string'
+                )
+              )
+            );
+          } catch {
+            log.warn('Run Hook Payload Unread');
+          }
+          return new MicrovmHookProxy(this.pipeline, this, 200);
+        })
+      );
+    }
     if (!this.isExec) {
       this.req.resume();
       return of(new MicrovmHookProxy(this.pipeline, this, this.hook ? 200 : 404));
@@ -111,7 +139,10 @@ export class MicrovmRequest extends Request<MicrovmPipeline> {
         }
 
         const { cmd, args = [], cwd, env, detached } = event.spec!;
-        const request = new ShellRequest(this.pipeline, [cmd, ...args], { cwd, env });
+        const request = new ShellRequest(this.pipeline, [cmd, ...args], {
+          cwd,
+          env: { ...this.pipeline.runEnv, ...env },
+        });
         // A command gets no input: a read would otherwise wait on stdin forever.
         request.fds.stdin.end();
         return new MicrovmShellProxy(this.pipeline, request, this, detached).background();

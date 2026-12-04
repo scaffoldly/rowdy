@@ -343,6 +343,54 @@ describe('aws microvm pipeline', () => {
     const text = (mine: Frame[], stream: number): string =>
       Buffer.concat(mine.filter((frame) => frame.stream === stream).map(({ payload }) => payload)).toString();
 
+    it("runs a command with the run hook's env under its secrets, under the command's own", async () => {
+      const url = await serve();
+      const run = await fetch(`${url}${HOOKS}/run`, {
+        method: 'POST',
+        body: JSON.stringify({
+          env: { MODE: 'env', OTHER: 'env' },
+          secrets: { MODE: 'secret', TOKEN: 'secret', NUMBER: 1 },
+        }),
+      });
+
+      const mine = await frames(
+        await exec(url, 'sh', ['-c', 'echo "$TOKEN $MODE $OTHER $MINE [$NUMBER]"'], {
+          env: { MINE: 'm', OTHER: 'mine' },
+        })
+      );
+
+      expect(run.status).toBe(200);
+      expect(text(mine, EXEC_STREAM.STDOUT)).toBe('secret secret mine m []\n');
+    });
+
+    it('reads the payload from an envelope too, as a string in its runHookPayload', async () => {
+      const url = await serve();
+      const runHookPayload = JSON.stringify({ env: { MODE: 'env' }, secrets: { TOKEN: 'secret' } });
+
+      const run = await fetch(`${url}${HOOKS}/run`, {
+        method: 'POST',
+        body: JSON.stringify({ microvmId: 'mvm-1', runHookPayload }),
+      });
+      const mine = await frames(await exec(url, 'sh', ['-c', 'echo "$TOKEN $MODE"']));
+
+      expect(run.status).toBe(200);
+      expect(text(mine, EXEC_STREAM.STDOUT)).toBe('secret env\n');
+    });
+
+    it.each([
+      ['no body', undefined],
+      ['one that is not JSON', 'not json'],
+      ['JSON that is no object', '"text"'],
+    ])('answers a run hook with %s, giving commands nothing from it', async (_, body) => {
+      const url = await serve();
+
+      const run = await fetch(`${url}${HOOKS}/run`, { method: 'POST', body });
+      const mine = await frames(await exec(url, 'sh', ['-c', 'echo "[$TOKEN]"']));
+
+      expect(run.status).toBe(200);
+      expect(text(mine, EXEC_STREAM.STDOUT)).toBe('[]\n');
+    });
+
     it('streams the frames of a command', async () => {
       const url = await serve();
 
