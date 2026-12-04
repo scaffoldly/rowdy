@@ -56,9 +56,9 @@ import {
   race,
   retry,
   BehaviorSubject,
+  NEVER,
 } from 'rxjs';
-import { parseSecrets } from '../../secrets';
-import type { AwsOptions, FileRange, SandboxMetadata, SandboxUrl, SecretOptions } from '../../sandbox';
+import type { AwsOptions, FileRange, SandboxMetadata, SandboxPayload, SandboxUrl, SecretOptions } from '../../sandbox';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
 import type { SandboxEnvironment } from '../../sandbox/internal/environment';
 import { Attributes, Logger, Redact, Trace } from '../../log';
@@ -86,6 +86,9 @@ const ASLEEP: ReadonlyArray<string> = ['SUSPENDING', 'SUSPENDED'];
 
 /** Seconds a VM exists, running or suspended. AWS's most, and not adjustable. */
 const LIFETIME = 28_800;
+
+/** The most bytes `RunMicrovm` takes as a VM's run hook payload: here, the base64 of its JSON. */
+const RUN_HOOK_PAYLOAD = 16_384;
 
 export { POLL };
 
@@ -306,8 +309,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
   // What rowdy makes for the sandbox, apart from its running VMs.
   private image = new MicrovmImage(this.environment);
   private commands = new Set<AbortController>();
-  // Its secrets as last read or written here, or undefined until then.
-  private readonly secrets$ = new BehaviorSubject<Record<string, string> | undefined>(undefined);
+  // Its payload as last read or written here, or undefined until then.
+  private readonly payload$ = new BehaviorSubject<SandboxPayload | undefined>(undefined);
   // Each VM's token for the hooks port, asked for on first use and replayed until half its life is gone.
   private hooksTokens = new Map<string, Observable<Record<string, string>>>();
 
@@ -351,7 +354,6 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
       .withImage(image, layersFrom)
       .withTimeout(timeout)
       .withMemory(memory)
-      .withEnvironment(env)
       .withMeta(meta)
       .withWait(wait);
 
@@ -399,7 +401,9 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
       switchMap((found) => {
         if (!found) {
           // Built and waited for, it runs as one from a prebuilt image does; not waited for, its first command starts it.
-          return this.image.observe().pipe(
+          // Either way its VM gets its env from its payload, never its image.
+          return this.writePayload(name, (payload) => ({ ...payload, env }), { signal }).pipe(
+            switchMap(() => this.image.observe()),
             last(),
             switchMap(() => (wait ? this.vm() : of(undefined))),
             map(() => this)
@@ -413,7 +417,11 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         return forkJoin({
           bucket: ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER),
           // No execution role: code in the VM could read a role's credentials, and with none it has nothing to use.
-          run: this.runVM({ imageIdentifier: imageArn, imageVersion, idle: timeout / 1000 }).pipe(
+          // Its payload by its own name: its record, which a later VM is found by, is made after.
+          run: this.writePayload(name, (payload) => ({ ...payload, env }), { signal }).pipe(
+            switchMap((payload) =>
+              this.runVM({ imageIdentifier: imageArn, imageVersion, idle: timeout / 1000, payload })
+            ),
             tap(({ microvmId }) => (started = microvmId))
           ),
         }).pipe(
@@ -548,19 +556,11 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     const controller = new AbortController();
     this.commands.add(controller);
 
-    const exec$ = defer(() =>
-      forkJoin({ vm: this.vm(), secrets: from(this.getSecrets({ signal: controller.signal })) })
-    ).pipe(
-      switchMap(({ vm: { microvmId, endpoint, imageVersion, startedAt }, secrets }) =>
+    const exec$ = defer(() => this.vm()).pipe(
+      switchMap(({ microvmId, endpoint, imageVersion, startedAt }) =>
         this.fetchHooks(microvmId, endpoint, EXEC_PATH, {
           method: 'POST',
-          body: JSON.stringify({
-            apiVersion: 'rowdy.run/v1alpha1',
-            kind: 'Exec',
-            // Its sandbox's secrets under the command's own env, which overrides them.
-            spec: { ...spec, env: { ...secrets, ...spec.env } },
-            status: undefined,
-          }),
+          body: JSON.stringify({ apiVersion: 'rowdy.run/v1alpha1', kind: 'Exec', spec, status: undefined }),
           signal: controller.signal,
         }).pipe(
           map((response) => {
@@ -780,111 +780,218 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     args: (name: string, value: string | null) => [name, value === null ? '[deleted]' : `(${value.length} chars)`],
   })
   async putSecret(name: string, value: string | null, options?: SecretOptions): Promise<void> {
-    // As a dotenv name: what parseSecrets reads back, which `__proto__` never is.
+    // As an environment variable's name, which `__proto__` never is.
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === '__proto__') {
       throw new SandboxError(`A secret's name is letters, digits and _, and doesn't start with a digit: ${name}`);
     }
-    const abortSignal = options?.signal;
-    // Its sandbox's secrets, one dotenv file beside what rowdy keeps for it, by its name: a prebuilt one's from its
-    // record, another's its image's. Never a snapshot's, which may not have been asked for yet.
-    const Key = `${this.record?.name ?? this.sandboxId}/.env`;
     return lastValueFrom(
-      ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER).pipe(
-        switchMap((Bucket) =>
-          defer(() => this.s3.send(new GetObjectCommand({ Bucket, Key }), { abortSignal })).pipe(
-            switchMap(async ({ Body, ETag }) => ({ text: (await Body?.transformToString()) ?? '', ETag })),
-            catchError((error) =>
-              error?.name === 'NoSuchKey' ? of({ text: '', ETag: undefined }) : throwError(() => error)
-            ),
-            map(({ text, ETag }) => ({
-              ETag,
-              // A null one is removed.
-              secrets: Object.fromEntries(
-                Object.entries({ ...parseSecrets(text), [name]: value }).filter(
-                  (entry): entry is [string, string] => entry[1] !== null
-                )
-              ),
-            })),
-            switchMap(({ ETag, secrets }) =>
-              from(
-                this.s3.send(
-                  new PutObjectCommand({
-                    Bucket,
-                    Key,
-                    // Each value a JSON string, which parseSecrets decodes as JSON: any value comes back as it went in.
-                    Body: Object.entries(secrets)
-                      .map(([key, secret]) => `${key}=${JSON.stringify(secret)}\n`)
-                      .join(''),
-                    ContentType: 'text/plain; charset=utf-8',
-                    // Its meta as tags, under the prefix a sandbox image's meta has.
-                    ...(options?.meta &&
-                      Object.keys(options.meta).length && {
-                        Tagging: new URLSearchParams(
-                          Object.fromEntries(
-                            Object.entries(options.meta).map(([key, tag]) => [`${META_TAG}${key}`, tag])
-                          )
-                        ).toString(),
-                      }),
-                    // Only over the file it read, or where there was none: another write in between is read again.
-                    ...(ETag ? { IfMatch: ETag } : { IfNoneMatch: '*' }),
-                  }),
-                  { abortSignal }
-                )
-              ).pipe(map(() => secrets))
-            ),
-            retry({
-              count: 10,
-              delay: (error, count) =>
-                error?.$metadata?.httpStatusCode === 412 || error?.$metadata?.httpStatusCode === 409
-                  ? timer(count * 100)
-                  : throwError(() => error),
-            })
-          )
-        ),
-        // What it wrote is what it has now.
-        tap((secrets) => this.secrets$.next(secrets)),
-        map(() => undefined)
-      )
+      this.writePayload(
+        this.record?.name ?? this.sandboxId,
+        (payload) => ({
+          ...payload,
+          // A null one is removed.
+          secrets: Object.fromEntries(
+            Object.entries({ ...payload.secrets, [name]: value }).filter(
+              (entry): entry is [string, string] => entry[1] !== null
+            )
+          ),
+        }),
+        options
+      ).pipe(map(() => undefined))
     );
   }
 
   async listSecrets(options?: SecretOptions): Promise<string[]> {
-    return this.getSecrets(options).then((secrets) => Object.keys(secrets));
+    return this.getPayload(options).then(({ secrets }) => Object.keys(secrets));
   }
 
-  // A secret's value never reaches a log.
-  @Redact((secret?: string) => (secret === undefined ? secret : `(${secret.length} chars)`))
-  async getSecret(name: string, options?: SecretOptions): Promise<string | undefined> {
-    // Its own, never one an object has from its prototype, like `constructor`.
-    return this.getSecrets(options).then((secrets) => Object.entries(secrets).find(([key]) => key === name)?.[1]);
+  // A class's @Trace passes over a method that's neither async nor Observable.
+  @Trace
+  onPayload(options: SecretOptions, callback: (payload: SandboxPayload | Error) => Promise<void>): () => void {
+    const { signal } = options;
+    const subscription = from(this.getPayload(options))
+      .pipe(
+        // Then each change written through this compute.
+        switchMap(() => this.payload$),
+        filter((payload): payload is SandboxPayload => payload !== undefined),
+        // Copies with no prototype: a caller's changes never reach what's kept, and no name finds what every object has.
+        map(({ env, secrets }): SandboxPayload | Error => ({
+          env: Object.assign(Object.create(null), env) as Record<string, string>,
+          secrets: Object.assign(Object.create(null), secrets) as Record<string, string>,
+        })),
+        // Its error, last, never with what was read.
+        catchError((error) => {
+          this.log.warn('Sandbox Payload Unread', { error: `${error?.message ?? error}` });
+          return of(error instanceof Error ? error : new Error(String(error)));
+        }),
+        takeUntil(signal ? iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')) : NEVER),
+        // One at a time, each once the callback before it has settled. One that rejects is only logged.
+        concatMap((payload) =>
+          defer(() => this.called(callback, payload)).pipe(
+            catchError((error) => {
+              this.log.warn('Sandbox Payload Callback Failed', { error: `${error?.message ?? error}` });
+              return EMPTY;
+            })
+          )
+        )
+      )
+      .subscribe();
+    return () => subscription.unsubscribe();
   }
 
+  /** Calls `callback` with `payload`, as onPayload does: a span each. */
+  // A payload's values never reach a log.
+  @Redact({
+    args: (callback: unknown, payload: SandboxPayload | Error) => [
+      callback,
+      payload instanceof Error ? payload : '[payload]',
+    ],
+  })
+  // How many of each it was given, or the error's name, never names or values.
+  @Attributes({
+    args: (_callback: unknown, payload: SandboxPayload | Error) =>
+      payload instanceof Error
+        ? { 'rowdy.payload.error': payload.name }
+        : {
+            'rowdy.payload.env.count': Object.keys(payload.env).length,
+            'rowdy.payload.secrets.count': Object.keys(payload.secrets).length,
+          },
+  })
+  private async called(
+    callback: (payload: SandboxPayload | Error) => Promise<void>,
+    payload: SandboxPayload | Error
+  ): Promise<void> {
+    return callback(payload);
+  }
+
+  /** Its env and secrets: read once, then as last read or written here. */
+  // How many of each, never their names or values.
+  @Attributes({
+    result: ({ env, secrets }: SandboxPayload) => ({
+      'rowdy.payload.env.count': Object.keys(env).length,
+      'rowdy.payload.secrets.count': Object.keys(secrets).length,
+    }),
+  })
   // Their names, never their values.
-  @Redact((secrets: Record<string, string>) =>
-    Object.fromEntries(Object.entries(secrets).map(([name, secret]) => [name, `(${secret.length} chars)`]))
-  )
-  async getSecrets(options?: SecretOptions): Promise<Record<string, string>> {
-    const abortSignal = options?.signal;
-    const Key = `${this.record?.name ?? this.sandboxId}/.env`;
+  @Redact(({ env, secrets }: SandboxPayload) => ({
+    env: Object.fromEntries(Object.entries(env).map(([name, value]) => [name, `(${value.length} chars)`])),
+    secrets: Object.fromEntries(Object.entries(secrets).map(([name, secret]) => [name, `(${secret.length} chars)`])),
+  }))
+  private async getPayload(options?: SecretOptions): Promise<SandboxPayload> {
     return lastValueFrom(
-      this.secrets$.pipe(
+      this.payload$.pipe(
         take(1),
         // Read once, then as last read or written here.
         switchMap((cached) =>
           cached
             ? of(cached)
-            : ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
-                switchMap((Bucket) => this.s3.send(new GetObjectCommand({ Bucket, Key }), { abortSignal })),
-                switchMap(async ({ Body }) => parseSecrets((await Body?.transformToString()) ?? '')),
-                // No file, or no sandbox bucket at all, is no secrets.
-                catchError((error) => (error?.name === 'NoSuchKey' ? EMPTY : throwError(() => error))),
-                defaultIfEmpty({}),
-                tap((secrets) => this.secrets$.next(secrets))
+            : this.readPayload(this.record?.name ?? this.sandboxId, options).pipe(
+                map(({ payload }) => payload),
+                tap((payload) => this.payload$.next(payload))
               )
         ),
         // A copy: a caller's changes never reach what's kept.
-        map((secrets) => ({ ...secrets }))
+        map(({ env, secrets }) => ({ env: { ...env }, secrets: { ...secrets } }))
       )
+    );
+  }
+
+  /**
+   * The sandbox `name`'s payload, `{name}/payload.json` beside what rowdy keeps for it, and its ETag; empty with none,
+   * and with no sandbox bucket unless `create` makes one.
+   */
+  // A payload's values never reach a log.
+  @Redact(() => '[payload]')
+  private readPayload(
+    name: string,
+    options?: SecretOptions & { create?: boolean }
+  ): Observable<{ Bucket?: string; ETag?: string; payload: SandboxPayload }> {
+    const abortSignal = options?.signal;
+    const Key = `${name}/payload.json`;
+    return ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER, options?.create ?? false).pipe(
+      switchMap((Bucket) =>
+        defer(() => this.s3.send(new GetObjectCommand({ Bucket, Key }), { abortSignal })).pipe(
+          switchMap(async ({ Body, ETag }) => {
+            const { env = {}, secrets = {} } = JSON.parse(
+              (await Body?.transformToString()) || '{}'
+            ) as Partial<SandboxPayload>;
+            return { Bucket, ETag, payload: { env, secrets } };
+          }),
+          catchError((error) =>
+            error?.name === 'NoSuchKey'
+              ? of({ Bucket, ETag: undefined, payload: { env: {}, secrets: {} } })
+              : throwError(() => error)
+          )
+        )
+      ),
+      defaultIfEmpty({ Bucket: undefined, ETag: undefined, payload: { env: {}, secrets: {} } })
+    );
+  }
+
+  /**
+   * Writes `change` of the sandbox `name`'s payload, only over the version it read, or where there was none, reading
+   * again when another write came first. Its meta tags what's written. Rejects one past what a run hook takes.
+   */
+  // A payload's values never reach a log.
+  @Redact({ args: (name: string) => [name, '[change]'], result: () => '[payload]' })
+  // How many of each it wrote, never their names or values.
+  @Attributes({
+    result: ({ env, secrets }: SandboxPayload) => ({
+      'rowdy.payload.env.count': Object.keys(env).length,
+      'rowdy.payload.secrets.count': Object.keys(secrets).length,
+    }),
+  })
+  private writePayload(
+    name: string,
+    change: (payload: SandboxPayload) => SandboxPayload,
+    options?: SecretOptions
+  ): Observable<SandboxPayload> {
+    const abortSignal = options?.signal;
+    const Key = `${name}/payload.json`;
+    return this.readPayload(name, { ...options, create: true }).pipe(
+      switchMap(({ Bucket, ETag, payload }) => {
+        const changed = change(payload);
+        const Body = JSON.stringify(changed);
+        // As RunMicrovm takes it, base64, so a VM always starts with it.
+        const encoded = Buffer.from(Body).toString('base64').length;
+        if (encoded > RUN_HOOK_PAYLOAD) {
+          return throwError(
+            () =>
+              new SandboxError(
+                `A sandbox's env and secrets are at most ${RUN_HOOK_PAYLOAD} bytes as base64 JSON, not ${encoded}`
+              )
+          );
+        }
+        return from(
+          this.s3.send(
+            new PutObjectCommand({
+              Bucket,
+              Key,
+              Body,
+              ContentType: 'application/json',
+              // Its meta as tags, under the prefix a sandbox image's meta has.
+              ...(options?.meta &&
+                Object.keys(options.meta).length && {
+                  Tagging: new URLSearchParams(
+                    Object.fromEntries(Object.entries(options.meta).map(([key, tag]) => [`${META_TAG}${key}`, tag]))
+                  ).toString(),
+                }),
+              // Only over the version it read, or where there was none: another write in between is read again.
+              ...(ETag ? { IfMatch: ETag } : { IfNoneMatch: '*' }),
+            }),
+            { abortSignal }
+          )
+        ).pipe(map(() => changed));
+      }),
+      retry({
+        count: 10,
+        delay: (error, count) =>
+          error?.$metadata?.httpStatusCode === 412 || error?.$metadata?.httpStatusCode === 409
+            ? timer(count * 100)
+            : throwError(() => error),
+      }),
+      // What it wrote is what it has now.
+      tap((payload) => this.payload$.next(payload))
     );
   }
 
@@ -1131,17 +1238,31 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     );
   }
 
-  /** Starts a VM from an image ARN. It suspends after `idle` seconds without traffic, and stays resumable for its lifetime. */
+  /**
+   * Starts a VM from an image ARN. It suspends after `idle` seconds without traffic, and stays resumable for its lifetime.
+   * Its `payload` is its run hook's request body.
+   */
+  // A payload's values never reach a log.
+  @Redact({ args: (spec: { payload?: SandboxPayload }) => [{ ...spec, payload: spec.payload && '[payload]' }] })
+  // How many of each its VM is given, never their names or values.
+  @Attributes({
+    args: ({ payload }: { payload?: SandboxPayload }) => ({
+      'rowdy.payload.env.count': Object.keys(payload?.env ?? {}).length,
+      'rowdy.payload.secrets.count': Object.keys(payload?.secrets ?? {}).length,
+    }),
+  })
   private runVM({
     imageIdentifier,
     imageVersion,
     executionRoleArn,
     idle,
+    payload,
   }: {
     imageIdentifier: string;
     imageVersion?: string;
     executionRoleArn?: string;
     idle: number;
+    payload?: SandboxPayload;
   }): Observable<RunMicrovmCommandOutput> {
     const region = imageIdentifier.split(':')[3];
     const connector = (id: string): string =>
@@ -1155,6 +1276,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
           ingressNetworkConnectors: [connector('HTTP_INGRESS')],
           egressNetworkConnectors: [connector('INTERNET_EGRESS')],
           maximumDurationInSeconds: LIFETIME,
+          // Base64 of its JSON: a string with nothing in it to escape, in an envelope, a variable or a shell.
+          ...(payload && { runHookPayload: Buffer.from(JSON.stringify(payload)).toString('base64') }),
           // A quiet command doesn't count as traffic, so it's suspended with the VM.
           idlePolicy: {
             maxIdleDurationSeconds: Math.min(idle, LIFETIME),
@@ -1199,13 +1322,17 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
             const live = items.find(({ state }) => state && !DEAD.includes(state));
             if (live?.microvmId) return of(live.microvmId);
 
-            return from(this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier, imageVersion }))).pipe(
-              switchMap(({ buildRoleArn: executionRoleArn }) =>
+            return forkJoin({
+              version: from(this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier, imageVersion }))),
+              payload: from(this.getPayload()),
+            }).pipe(
+              switchMap(({ version: { buildRoleArn: executionRoleArn }, payload }) =>
                 this.runVM({
                   imageIdentifier,
                   imageVersion,
                   executionRoleArn,
                   idle: Number(tags?.[TIMEOUT_TAG]) || 900,
+                  payload,
                 })
               ),
               map(({ microvmId }) => microvmId!)

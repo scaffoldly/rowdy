@@ -365,17 +365,7 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
     throw new SandboxError('secrets are not implemented on runtime aws.lambda');
   }
 
-  // A secret's value never reaches a log.
-  @Redact((secret?: string) => (secret === undefined ? secret : `(${secret.length} chars)`))
-  async getSecret(_name: string): Promise<string | undefined> {
-    throw new SandboxError('secrets are not implemented on runtime aws.lambda');
-  }
-
-  // Their names, never their values.
-  @Redact((secrets: Record<string, string>) =>
-    Object.fromEntries(Object.entries(secrets).map(([name, secret]) => [name, `(${secret.length} chars)`]))
-  )
-  async getSecrets(): Promise<Record<string, string>> {
+  onPayload(): () => void {
     throw new SandboxError('secrets are not implemented on runtime aws.lambda');
   }
 }

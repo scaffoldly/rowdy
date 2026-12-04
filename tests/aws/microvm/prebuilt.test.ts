@@ -112,6 +112,8 @@ describe('aws microvm compute from a prebuilt image', () => {
         return {};
       },
       PutObjectCommand: () => ({}),
+      // No payload yet.
+      GetObjectCommand: () => Promise.reject(missing('NoSuchKey')),
       DeleteRolePolicyCommand: () => ({}),
       DeleteRoleCommand: () => ({}),
       DeleteLogGroupCommand: () => ({}),
@@ -277,8 +279,10 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       await compute.putSecret('TOKEN', 'abc');
 
-      const env = sent.filter(({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/.env'));
-      expect(env.map(({ input }) => input.Key)).toEqual(['box-abcde/.env']);
+      const payloads = sent.filter(
+        ({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/payload.json')
+      );
+      expect([...new Set(payloads.map(({ input }) => input.Key))]).toEqual(['box-abcde/payload.json']);
     });
 
     it('keeps its record by its VM', async () => {
@@ -286,7 +290,9 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       await compute.create(SPEC, new AbortController().signal);
 
-      const { Bucket, Key, Body } = input(sent, 'PutObjectCommand') as { Bucket: string; Key: string; Body: string };
+      const { Bucket, Key, Body } = sent.find(
+        ({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.startsWith('sandboxes/')
+      )!.input as { Bucket: string; Key: string; Body: string };
       expect(Bucket).toBe('rowdy-sandboxes-abc');
       expect(Key).toBe(`sandboxes/${MICROVM_ID}.json`);
       expect(JSON.parse(Body)).toMatchObject({
@@ -365,7 +371,11 @@ describe('aws microvm compute from a prebuilt image', () => {
     it('ends a VM it started for a sandbox it could not keep a record of', async () => {
       const { compute, sent } = setup({
         ...(await built()),
-        PutObjectCommand: () => Promise.reject(Object.assign(new Error('nope'), { name: 'AccessDenied' })),
+        // Its record, after its VM started.
+        PutObjectCommand: ({ Key }) =>
+          `${Key}`.startsWith('sandboxes/')
+            ? Promise.reject(Object.assign(new Error('nope'), { name: 'AccessDenied' }))
+            : {},
       });
 
       await expect(compute.create(SPEC, new AbortController().signal)).rejects.toThrow('nope');

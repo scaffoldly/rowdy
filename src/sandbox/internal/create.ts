@@ -23,6 +23,22 @@ export class SandboxPromiseImpl<R extends string = string> implements SandboxPro
   readonly mkDir: Sandbox<R>['mkDir'] = (...args) => this.created.then((sandbox) => sandbox.mkDir(...args));
   readonly url: Sandbox<R>['url'] = (...args) => this.created.then((sandbox) => sandbox.url(...args));
   readonly putSecret: Sandbox<R>['putSecret'] = (...args) => this.created.then((sandbox) => sandbox.putSecret(...args));
+  // Once it's created; called off before then, it's never subscribed.
+  readonly onPayload: Sandbox<R>['onPayload'] = (options, callback) => {
+    let off: (() => void) | undefined;
+    let done = false;
+    this.created.then(
+      (sandbox) => {
+        if (!done) off = sandbox.onPayload(options, callback);
+      },
+      // A failed create is every call's error, the awaited sandbox's included.
+      () => undefined
+    );
+    return () => {
+      done = true;
+      off?.();
+    };
+  };
   readonly listSecrets: Sandbox<R>['listSecrets'] = (...args) =>
     this.created.then((sandbox) => sandbox.listSecrets(...args));
   readonly refresh: Sandbox<R>['refresh'] = () => this.created.then((sandbox) => sandbox.refresh());

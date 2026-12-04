@@ -1,6 +1,8 @@
 import { Logger } from '@scaffoldly/rowdy';
 import { CdkInstrumentation } from '../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { context } from '@opentelemetry/api';
 import {
   CommandFinished,
   Exec,
@@ -1455,8 +1457,7 @@ describe('sandbox', () => {
 
       await expect(compute.putSecret('TOKEN', 'value')).rejects.toThrow(refused);
       await expect(compute.listSecrets()).rejects.toThrow(refused);
-      await expect(compute.getSecret('TOKEN')).rejects.toThrow(refused);
-      await expect(compute.getSecrets()).rejects.toThrow(refused);
+      expect(() => compute.onPayload({}, async () => undefined)).toThrow(refused);
     });
 
     it('passes the options of putSecret and listSecrets on, with its own signal too', async () => {
@@ -1676,8 +1677,7 @@ describe('sandbox', () => {
             url: refused,
             putSecret: refused,
             listSecrets: refused,
-            getSecret: refused,
-            getSecrets: refused,
+            onPayload: () => () => undefined,
           };
           made.set(compute.name, compute);
           return compute;
@@ -2471,6 +2471,44 @@ describe('sandbox', () => {
       await new Promise(setImmediate);
       return spans.getFinishedSpans().find((span) => span.name === name)?.attributes;
     };
+
+    it('traces onPayload, naming the sandbox, and its read under it, counting what it found', async () => {
+      jest.spyOn(MicrovmCompute.prototype, 'create').mockImplementation(function (this: MicrovmCompute) {
+        return Promise.resolve(this);
+      });
+      jest.spyOn(MicrovmCompute.prototype, 'metadata').mockImplementation(function (this: MicrovmCompute) {
+        return Promise.resolve({ ...this['snapshot'], name: 'box', runtime: 'aws.microvm' } as never);
+      });
+      jest.spyOn(MicrovmCompute.prototype, 'sandboxId', 'get').mockReturnValue('box');
+      jest
+        .spyOn(MicrovmCompute.prototype as unknown as { readPayload: () => unknown }, 'readPayload')
+        .mockReturnValue(of({ payload: { env: { A: 'b' }, secrets: { TOKEN: 'hunter2', OTHER: 'x' } } }));
+      const sandbox = await SandboxImpl.create({ runtime: 'aws.microvm' });
+      spans.reset();
+      // A span's children are found by the active context, which needs a context manager to carry it.
+      const manager = new AsyncLocalStorageContextManager().enable();
+      context.setGlobalContextManager(manager);
+
+      await new Promise<void>((resolve) => {
+        const off = sandbox.onPayload({}, async () => {
+          off();
+          resolve();
+        });
+      });
+
+      expect(await attributes('SandboxImpl.onPayload')).toMatchObject({
+        'rowdy.sandbox.name': 'box',
+        'rowdy.sandbox.runtime': 'aws.microvm',
+      });
+      const finished = spans.getFinishedSpans();
+      const on = finished.find(({ name }) => name === 'SandboxImpl.onPayload')!;
+      const read = finished.find(({ name }) => name === 'MicrovmCompute.getPayload')!;
+      expect(read.attributes).toMatchObject({ 'rowdy.payload.env.count': 1, 'rowdy.payload.secrets.count': 2 });
+      expect(read.spanContext().traceId).toBe(on.spanContext().traceId);
+      expect(JSON.stringify(finished.map(({ attributes }) => attributes))).not.toContain('hunter2');
+      context.disable();
+      manager.disable();
+    });
 
     it('names the sandbox create made, from what it resolved to', async () => {
       await SandboxImpl.create({ runtime: 'aws.lambda' });

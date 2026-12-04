@@ -211,14 +211,14 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
   sandbox's zip. An S3 ARN names no account, so `aws:ResourceAccount` keeps `rowdy-sandboxes-*` to
   buckets in yours. `s3:PutBucketTagging` and `s3:TagResource` cover a bucket created with tags, whichever
   AWS checks.
-- **Secrets:** a microVM sandbox's secrets are one dotenv file in the sandbox bucket, `{name}/.env`.
-  `SandboxZips` already covers it: `putSecret` reads it with `s3:GetObject` and writes it with
-  `s3:PutObject`, only over the version it read, and `getSecret`, `getSecrets` and `listSecrets` read it.
-  A `putSecret` given `meta` tags the file with it, which takes `s3:PutObjectTagging` too.
-  Every command in a microVM sandbox reads it first, so its secrets are in the command's environment.
-  A missing file, or no sandbox bucket, is no secrets. A host role that can't read the file, though,
-  can't run any command in a microVM sandbox. A sandbox's own role can read only its zip, and a prebuilt
-  sandbox's VM has no role, so code in a VM can't read any sandbox's secrets, its own included.
+- **Env and secrets:** a microVM sandbox's env and secrets are one file in the sandbox bucket,
+  `{name}/payload.json`, which `SandboxZips` covers. `create` writes its env there, and `putSecret` its
+  secrets, each with `s3:GetObject` and `s3:PutObject`, only over the version it read, and with
+  `s3:PutObjectTagging` too when given `meta`. Starting a VM reads it, and `RunMicrovm` hands it to the VM
+  as its run hook payload. A missing file, or no sandbox bucket, is no env and no secrets, but a host
+  role that can't read or write it can't create a microVM sandbox or start its VM. A sandbox's own role
+  can read only its zip, and a prebuilt sandbox's VM has no role, so code in a VM can't read any
+  sandbox's payload from S3: it has only what its run hook was given.
 - **ECR:** an image is copied into a repository named after it, like `library/alpine`, so the
   repository ARN can't be narrower than the account.
 - **CloudWatch Logs:** rowdy makes each sandbox's log group, `/aws/lambda-microvms/{name}`, before it
@@ -354,8 +354,8 @@ sandbox's role today.
 }
 ```
 
-`ReadSandboxZip` reaches only zips, `{name}/{image}.zip`. Records and every sandbox's `.env` sit in the
-same bucket, and a sandbox role can never read them, whatever policy it's given.
+`ReadSandboxZip` reaches only zips, `{name}/{image}.zip`. Records and every sandbox's `payload.json` sit in
+the same bucket, and a sandbox role can never read them, whatever policy it's given.
 
 An `aws.lambda` sandbox's `RowdyPolicy` also grants the X-Ray and EC2 network interface actions every
 Lambda function's role gets. The boundary leaves them out, since a sandbox has no VPC and no tracing.
