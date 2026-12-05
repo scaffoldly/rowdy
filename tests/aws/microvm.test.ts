@@ -121,14 +121,27 @@ describe('aws microvm pipeline', () => {
       mergeMap((response) => response.into())
     );
 
+  // A free port can be taken by another worker between freePort and the pipeline's listen: that listen then fails, and
+  // a port of its own is tried again, never a request to another worker's server.
   const serve = async (results: Result<Pipeline>[] = []): Promise<string> => {
-    const port = await freePort();
     process.env.AWS_LAMBDA_MICROVM_IMAGE_ARN = ARN;
-    subscription = answered(new MicrovmPipeline(environment, port)).subscribe((result) => results.push(result));
-    const url = `http://127.0.0.1:${port}`;
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (await fetch(url).catch(() => undefined)) return url;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    for (let tries = 0; tries < 5; tries++) {
+      const port = await freePort();
+      let failed = false;
+      subscription = answered(new MicrovmPipeline(environment, port)).subscribe({
+        next: (result) => results.push(result),
+        error: () => (failed = true),
+      });
+      const url = `http://127.0.0.1:${port}`;
+      for (let attempt = 0; attempt < 250 && !failed; attempt++) {
+        if (await fetch(url).catch(() => undefined)) {
+          // A listen that failed says so within a tick of trying, so a moment after an answer it's surely ours.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          if (!failed) return url;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      subscription.unsubscribe();
     }
     throw new Error('hooks never listened');
   };

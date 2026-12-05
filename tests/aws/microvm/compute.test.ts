@@ -632,8 +632,19 @@ describe('aws microvm compute', () => {
         expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({ environmentVariables: {} });
       });
 
-      it('starts its VM with its payload as its run hook payload', async () => {
-        const { compute, sent } = setup({ GetObjectCommand: () => stored({ secrets: { TOKEN: 's' } }) });
+      it('starts its VM with its payload as its run hook payload, read fresh', async () => {
+        // S3's payload, as last written.
+        let file = JSON.stringify({ secrets: { TOKEN: 's' } });
+        const { compute, sent } = setup({
+          // The sandbox's bucket, there already, as a fresh read finds it.
+          ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+          GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+          GetObjectCommand: () => ({ Body: { transformToString: async () => file }, ETag: '"e1"' }),
+          PutObjectCommand: ({ Key, Body }) => {
+            if (Key === PAYLOAD) file = Body as string;
+            return {};
+          },
+        });
 
         await create(compute);
 
@@ -642,6 +653,36 @@ describe('aws microvm compute', () => {
         ).toEqual({
           env: { A: 'b' },
           secrets: { TOKEN: 's' },
+        });
+      });
+
+      it("starts a later VM with another handle's secrets too, never its own cached copy", async () => {
+        // S3's payload, as last written.
+        let file: string | undefined;
+        const { compute, sent } = setup({
+          // The sandbox's bucket, there already, as a fresh read finds it.
+          ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+          GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+          GetObjectCommand: () =>
+            file === undefined
+              ? Promise.reject(missing('NoSuchKey'))
+              : { Body: { transformToString: async () => file }, ETag: '"e1"' },
+          PutObjectCommand: ({ Key, Body }) => {
+            if (Key === PAYLOAD) file = Body as string;
+            return {};
+          },
+        });
+        await create(compute);
+        // Another handle's putSecret, straight to S3, and this one's VM gone.
+        file = JSON.stringify({ env: { A: 'b' }, secrets: { TOKEN: 'from-elsewhere' } });
+        compute['payload$'].next({ env: { A: 'b' }, secrets: {} });
+
+        await compute.resume();
+
+        const runs = sent.filter(({ name }) => name === 'RunMicrovmCommand');
+        expect(JSON.parse(Buffer.from(runs.pop()!.input.runHookPayload as string, 'base64').toString())).toEqual({
+          env: { A: 'b' },
+          secrets: { TOKEN: 'from-elsewhere' },
         });
       });
 
@@ -825,11 +866,17 @@ describe('aws microvm compute', () => {
     };
 
     it('counts the env and secrets it writes and starts its VM with, never their values', async () => {
+      // S3's payload, as last written.
+      let file = JSON.stringify({ secrets: { TOKEN: 'hunter2', OTHER: 'x' } });
       const { compute } = setup({
-        GetObjectCommand: () => ({
-          Body: { transformToString: async () => JSON.stringify({ secrets: { TOKEN: 'hunter2', OTHER: 'x' } }) },
-          ETag: '"e1"',
-        }),
+        // The sandbox's bucket, there already, as a fresh read finds it.
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        GetObjectCommand: () => ({ Body: { transformToString: async () => file }, ETag: '"e1"' }),
+        PutObjectCommand: ({ Key, Body }) => {
+          if (`${Key}`.endsWith('/payload.json')) file = Body as string;
+          return {};
+        },
       });
 
       await create(compute);

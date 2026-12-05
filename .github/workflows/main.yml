@@ -144,7 +144,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [version]
     name: Pre-release to NPM
-    if: github.ref == 'refs/heads/main'
+    # DEVNOTE: Opt-in: the repository variable NPM_PUBLISH is 'true' only once npm is to be published to again. Until
+    # then ghcr's image is the release.
+    if: github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'
 
     # DEVNOTE: Publishes with npm trusted publishing (OIDC), configured on npmjs.com for this
     # repository and main.yml. The exchanged OIDC token replaces NPM_TOKEN.
@@ -316,7 +318,7 @@ jobs:
 
   summary:
     runs-on: ubuntu-24.04
-    needs: [version, npm, publish-image]
+    needs: [version, publish-image]
     name: Pre-release Summary
     if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -330,14 +332,16 @@ jobs:
           echo "**Tag:** beta" >> $GITHUB_STEP_SUMMARY
           echo "**Commit:** ${GITHUB_SHA:0:7}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 📦 NPM Package" >> $GITHUB_STEP_SUMMARY
-          echo "Install the pre-release version:" >> $GITHUB_STEP_SUMMARY
-          echo '```bash' >> $GITHUB_STEP_SUMMARY
-          echo "npm install ${{ needs.version.outputs.name }}@beta" >> $GITHUB_STEP_SUMMARY
-          echo "# or specific version:" >> $GITHUB_STEP_SUMMARY
-          echo "npm install ${{ needs.version.outputs.name }}@${{ needs.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ vars.NPM_PUBLISH }}" = "true" ]; then
+            echo "### 📦 NPM Package" >> $GITHUB_STEP_SUMMARY
+            echo "Install the pre-release version:" >> $GITHUB_STEP_SUMMARY
+            echo '```bash' >> $GITHUB_STEP_SUMMARY
+            echo "npm install ${{ needs.version.outputs.name }}@beta" >> $GITHUB_STEP_SUMMARY
+            echo "# or specific version:" >> $GITHUB_STEP_SUMMARY
+            echo "npm install ${{ needs.version.outputs.name }}@${{ needs.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "### 🐳 Docker Image" >> $GITHUB_STEP_SUMMARY
           echo "Pull the pre-release Docker image:" >> $GITHUB_STEP_SUMMARY
           echo '```bash' >> $GITHUB_STEP_SUMMARY
