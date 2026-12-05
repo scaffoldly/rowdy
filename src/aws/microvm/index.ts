@@ -23,7 +23,9 @@ import {
   ListManagedMicrovmImageVersionsCommand,
   paginateListMicrovmImageVersions,
   paginateListMicrovms,
+  ListTagsCommand,
   TagResourceCommand,
+  UntagResourceCommand,
   UpdateMicrovmImageCommand,
 } from '@aws-sdk/client-lambda-microvms';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
@@ -875,13 +877,30 @@ export class MicrovmImage extends AwsResource {
               PROPAGATION
             )
           ),
-          // A prebuilt image's tags say what its newest version is built from: an update leaves them as they were.
+          // A prebuilt image's tags are its newest version's spec. UpdateMicrovmImage keeps an image's tags, and
+          // TagResource adds and replaces but never removes, so a key those tags lack is untagged. AWS's aws: keys
+          // are never touched.
           switchMap((created) =>
             iif(
               () => !!image && !!spec.description && !!spec.tags,
-              defer(() =>
-                this.microvms.send(new TagResourceCommand({ Resource: imageIdentifier, Tags: spec.tags }))
-              ).pipe(map(() => created)),
+              defer(() => this.microvms.send(new ListTagsCommand({ Resource: imageIdentifier }))).pipe(
+                switchMap(({ Tags = {} }) => {
+                  const stale = Object.keys(Tags).filter((key) => !(key in spec.tags!) && !key.startsWith('aws:'));
+                  return concat(
+                    defer(() =>
+                      this.microvms.send(new TagResourceCommand({ Resource: imageIdentifier, Tags: spec.tags }))
+                    ),
+                    stale.length
+                      ? defer(() =>
+                          this.microvms.send(new UntagResourceCommand({ Resource: imageIdentifier, TagKeys: stale }))
+                        )
+                      : EMPTY
+                  );
+                }),
+                ignoreElements(),
+                defaultIfEmpty(undefined),
+                map(() => created)
+              ),
               of(created)
             )
           ),
