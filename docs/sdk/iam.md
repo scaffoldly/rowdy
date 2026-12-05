@@ -69,7 +69,8 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
         "lambda:DeleteMicrovmImageVersion",
         "lambda:CreateMicrovmAuthToken",
         "lambda:ListTags",
-        "lambda:TagResource"
+        "lambda:TagResource",
+        "lambda:UntagResource"
       ],
       "Resource": "*"
     },
@@ -190,7 +191,8 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
   action takes are confirmed. `lambda:TagResource` is there because images are created with tags.
 - **Prebuilt image versions:** a sandbox finds the version of a prebuilt image built from its spec with
   `lambda:ListMicrovmImageVersions`, and a prebuilt build deletes all but the newest 10 with
-  `lambda:DeleteMicrovmImageVersion`.
+  `lambda:DeleteMicrovmImageVersion`. A rebuild retags the image with its newest version's tags
+  (`lambda:ListTags`, `lambda:TagResource`) and removes those it no longer has (`lambda:UntagResource`).
 - **Finding sandbox images:** `list` finds every sandbox image, with its tags, in one tag search,
   `tag:GetResources` filtered on `run.rowdy.aws=microvm`, and `create` waits until that search has a new
   sandbox's image. `tag:GetResources` can't be scoped, and returns tags only. `get` reads one image's tags

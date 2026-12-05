@@ -83,6 +83,8 @@ describe('aws microvm prebuild', () => {
       ListMicrovmsCommand: () => ({ items: [] }),
       DeleteMicrovmImageVersionCommand: () => ({}),
       TagResourceCommand: () => ({}),
+      ListTagsCommand: () => ({ Tags: {} }),
+      UntagResourceCommand: () => ({}),
     };
     const send: Client['send'] = async (command) => {
       const { name } = command.constructor;
@@ -169,6 +171,51 @@ describe('aws microvm prebuild', () => {
       }),
     });
     expect(names(sent).indexOf('TagResourceCommand')).toBeGreaterThan(names(sent).indexOf('UpdateMicrovmImageCommand'));
+  });
+
+  it("removes the tags an older version had that its newest version's lack, never AWS's own", async () => {
+    const { image, sent } = setup({
+      GetMicrovmImageCommand: () => ({ state: 'CREATED', latestActiveImageVersion: '1.0' }),
+      ListMicrovmImageVersionsCommand: () => ({
+        items: [{ imageVersion: '1.0', state: 'SUCCESSFUL', description: 'sha256:old spec:old' }],
+      }),
+      UpdateMicrovmImageCommand: () => ({ imageVersion: '2.0' }),
+      ListTagsCommand: () => ({
+        Tags: {
+          spec: 'old',
+          'layer.0': 'old-rowdy',
+          'layer.1': 'old-tunneld',
+          'layer.2': 'old-third',
+          retired: 'a field an older spec had',
+          'aws:cloudformation:stack-name': 'theirs',
+        },
+      }),
+    });
+    await build(image);
+
+    const untagged = input(sent, 'UntagResourceCommand');
+    expect(untagged.Resource).toBe(
+      'arn:aws:lambda:us-east-1:123456789012:microvm-image:ubuntu-latest-amd64-512-privileged'
+    );
+    // layer.0 and layer.1 are this version's too, and stay; the third layer and the retired field go.
+    expect([...(untagged.TagKeys as string[])].sort()).toEqual(['layer.2', 'retired']);
+    expect(names(sent).indexOf('UntagResourceCommand')).toBeGreaterThan(names(sent).indexOf('TagResourceCommand'));
+  });
+
+  it('removes nothing when its newest version has every tag the image has', async () => {
+    const { image, sent } = setup({
+      GetMicrovmImageCommand: () => ({ state: 'CREATED', latestActiveImageVersion: '1.0' }),
+      ListMicrovmImageVersionsCommand: () => ({
+        items: [{ imageVersion: '1.0', state: 'SUCCESSFUL', description: 'sha256:old spec:old' }],
+      }),
+      UpdateMicrovmImageCommand: () => ({ imageVersion: '2.0' }),
+      ListTagsCommand: () => ({ Tags: { spec: 'old', 'layer.0': 'old-rowdy' } }),
+    });
+
+    await build(image);
+
+    expect(names(sent)).toContain('TagResourceCommand');
+    expect(names(sent)).not.toContain('UntagResourceCommand');
   });
 
   it('tags a new image only as it creates it', async () => {
