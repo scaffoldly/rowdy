@@ -1264,7 +1264,11 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
 
             return forkJoin({
               version: from(this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier, imageVersion }))),
-              payload: from(this.getPayload()),
+              // Read fresh, never cached: another handle's putSecret is in it too.
+              payload: this.readPayload(this.record?.name ?? this.sandboxId).pipe(
+                map(({ payload }) => payload),
+                tap((payload) => this.payload$.next(payload))
+              ),
             }).pipe(
               switchMap(({ version: { buildRoleArn: executionRoleArn }, payload }) =>
                 this.runVM({

@@ -99,8 +99,9 @@ export class MicrovmRequest extends Request<MicrovmPipeline> {
     if (this.hook === 'run') {
       return from(text(this.req)).pipe(
         map((body) => {
-          // As rowdy's RunMicrovm sends it, base64 of `{ env, secrets }`, string values only. Anything else starts it
-          // with neither, never refused: a VM another tool started still runs. Never logged: it holds secrets.
+          // Base64 of `{ env, secrets }`, string values only, as rowdy's RunMicrovm sends it and tunneld, as PID 1,
+          // reads it the same way. Anything else starts it with neither, never refused: a VM another tool started still
+          // runs. Never logged: it holds secrets.
           try {
             // In AWS's documented envelope, `{ microvmId, runHookPayload }`; the base64 as the whole body is taken too.
             const envelope = body.trimStart().startsWith('{')
