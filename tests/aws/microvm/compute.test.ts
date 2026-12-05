@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { strFromU8, unzipSync } from 'fflate';
-import { of, throwError } from 'rxjs';
+import { of } from 'rxjs';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import { CdkInstrumentation, Logger } from '../../../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -9,7 +9,6 @@ import { MicrovmCompute, MicrovmRuntime, POLL, TERMINATE_POLL } from '../../../s
 import { EXEC_STREAM, execFrame } from '../../../src/proxy/shell';
 import { EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT } from '../../../src/aws/microvm';
 import { ComputeSpec, SandboxError } from '../../../src/sandbox/internal/compute';
-import type { SandboxPayload } from '../../../src/sandbox';
 import { CmdId } from '../../../src/aws/exec';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 
@@ -620,17 +619,6 @@ describe('aws microvm compute', () => {
       Body: { transformToString: async () => JSON.stringify(payload) },
       ETag,
     });
-    // The first payload onPayload calls back with.
-    const current = (compute: MicrovmCompute): Promise<SandboxPayload> =>
-      new Promise((resolve, reject) => {
-        const off = compute.onPayload({}, async (payload) => {
-          off();
-          if (payload instanceof Error) reject(payload);
-          else resolve(payload);
-        });
-        setTimeout(() => reject(new Error('no payload')), 1000);
-      });
-
     describe('create', () => {
       it('writes its env to its payload, not its image, keeping the secrets there, only over what it read', async () => {
         const { compute, sent } = setup({
@@ -762,11 +750,11 @@ describe('aws microvm compute', () => {
       });
     });
 
-    describe('onPayload and listSecrets', () => {
-      it('calls back at once with what it has, then with each change through it, until called off', async () => {
+    describe('listSecrets and the payload it reads', () => {
+      it('lists the names of what create and putSecret wrote, without reading it again', async () => {
         // S3's payload, as last written.
         let file: string | undefined;
-        const { compute } = setup({
+        const { compute, sent } = setup({
           GetObjectCommand: () =>
             file === undefined
               ? Promise.reject(missing('NoSuchKey'))
@@ -777,93 +765,12 @@ describe('aws microvm compute', () => {
           },
         });
         await create(compute);
-        const seen: (SandboxPayload | Error)[] = [];
-
-        const off = compute.onPayload({}, async (payload) => {
-          seen.push(payload);
-        });
-        await new Promise(setImmediate);
         await compute.putSecret('TOKEN', 'abc');
-        off();
         await compute.putSecret('LATER', 'x');
+        const reads = names(sent).filter((name) => name === 'GetObjectCommand').length;
 
-        expect(seen.map((payload) => JSON.parse(JSON.stringify(payload)))).toEqual([
-          { env: { A: 'b' }, secrets: {} },
-          { env: { A: 'b' }, secrets: { TOKEN: 'abc' } },
-        ]);
         await expect(compute.listSecrets()).resolves.toEqual(['TOKEN', 'LATER']);
-      });
-
-      it('stops when its signal aborts', async () => {
-        const { compute } = setup();
-        await create(compute);
-        const controller = new AbortController();
-        const seen: (SandboxPayload | Error)[] = [];
-
-        compute.onPayload({ signal: controller.signal }, async (payload) => {
-          seen.push(payload);
-        });
-        await new Promise(setImmediate);
-        controller.abort();
-        await compute.putSecret('TOKEN', 'abc');
-
-        expect(seen).toHaveLength(1);
-      });
-
-      it('calls back with the error of a read that fails, then with nothing', async () => {
-        const { compute } = setup();
-        await create(compute);
-        compute['payload$'].next(undefined);
-        jest
-          .spyOn(compute as unknown as { readPayload: () => unknown }, 'readPayload')
-          .mockReturnValue(throwError(() => missing('AccessDenied')));
-        const seen: (SandboxPayload | Error)[] = [];
-
-        compute.onPayload({}, async (payload) => {
-          seen.push(payload);
-        });
-        await new Promise(setImmediate);
-        compute['payload$'].next({ env: {}, secrets: { LATER: 'x' } });
-        await new Promise(setImmediate);
-
-        expect(seen).toHaveLength(1);
-        expect(seen[0]).toMatchObject({ name: 'AccessDenied' });
-      });
-
-      it('calls back one at a time, each once the one before has settled, past one that rejects', async () => {
-        const { compute } = setup();
-        await create(compute);
-        const order: string[] = [];
-        let first = true;
-
-        compute.onPayload({}, async (payload) => {
-          const secrets = Object.keys((payload as SandboxPayload).secrets).join(',');
-          order.push(`start ${secrets}`);
-          if (first) {
-            first = false;
-            await new Promise((resolve) => setTimeout(resolve, 20));
-            order.push(`end ${secrets}`);
-            throw new Error('callback failed');
-          }
-          order.push(`end ${secrets}`);
-        });
-        await new Promise(setImmediate);
-        compute['payload$'].next({ env: {}, secrets: { NEXT: 'x' } });
-        await new Promise((resolve) => setTimeout(resolve, 50));
-
-        expect(order).toEqual(['start ', 'end ', 'start NEXT', 'end NEXT']);
-      });
-
-      it('gives copies with no prototype, so no name finds what every object has', async () => {
-        const { compute } = setup();
-        await create(compute);
-
-        const payload = await current(compute);
-        payload.env.A = 'changed';
-
-        expect(payload.secrets.constructor).toBeUndefined();
-        expect(payload.env.toString).toBeUndefined();
-        expect((await current(compute)).env.A).toBe('b');
+        expect(names(sent).filter((name) => name === 'GetObjectCommand')).toHaveLength(reads);
       });
 
       it('reads it from S3 once for a handle that wrote nothing', async () => {
@@ -883,7 +790,7 @@ describe('aws microvm compute', () => {
         }) as typeof send;
         const before = sent.length;
 
-        await expect(current(compute)).resolves.toMatchObject({ secrets: { TOKEN: 'line\nbreak' } });
+        await expect(compute.listSecrets()).resolves.toEqual(['TOKEN']);
         await expect(compute.listSecrets()).resolves.toEqual(['TOKEN']);
         expect(sent.slice(before).filter(({ input }) => input.Key === PAYLOAD)).toHaveLength(1);
       });
@@ -894,7 +801,7 @@ describe('aws microvm compute', () => {
         compute['payload$'].next(undefined);
         const before = sent.length;
 
-        await expect(current(compute)).resolves.toMatchObject({ env: {}, secrets: {} });
+        await expect(compute.listSecrets()).resolves.toEqual([]);
         expect(names(sent.slice(before))).toEqual(['ListBucketsCommand']);
       });
     });
@@ -951,31 +858,6 @@ describe('aws microvm compute', () => {
       await compute.putSecret('TOKEN', 'abc');
 
       expect(await counted('MicrovmCompute.writePayload')).toEqual([[1, 1]]);
-    });
-
-    it('counts what each callback is given, and names the error of a failed read', async () => {
-      const { compute } = setup();
-      await create(compute);
-      spans.reset();
-
-      await new Promise<void>((resolve) => {
-        const off = compute.onPayload({}, async () => {
-          off();
-          resolve();
-        });
-      });
-      expect(await counted('MicrovmCompute.called')).toEqual([[1, 0]]);
-
-      compute['payload$'].next(undefined);
-      jest
-        .spyOn(compute as unknown as { readPayload: () => unknown }, 'readPayload')
-        .mockReturnValue(throwError(() => missing('AccessDenied')));
-      spans.reset();
-      await new Promise<void>((resolve) => compute.onPayload({}, async () => resolve()));
-      await new Promise(setImmediate);
-      expect(
-        spans.getFinishedSpans().find(({ name }) => name === 'MicrovmCompute.called')?.attributes['rowdy.payload.error']
-      ).toBe('AccessDenied');
     });
   });
 

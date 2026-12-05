@@ -19,7 +19,6 @@ import type {
   SandboxMetadata,
   SandboxOptions,
   AwsOptions,
-  SandboxPayload,
   SecretOptions,
   SandboxUrl,
   UrlOptions,
@@ -808,20 +807,6 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
     return this.compute.putSecret(name, value, { ...options, signal }).catch((error) => {
       throw humanize(error);
     });
-  }
-
-  // A class's @Trace passes over a method that's neither async nor Observable.
-  @Trace
-  @Attributes({
-    self: (self: SandboxImpl) => ({ 'rowdy.sandbox.name': self.name, 'rowdy.sandbox.runtime': self.runtime }),
-  })
-  onPayload(options: SecretOptions, callback: (payload: SandboxPayload | Error) => Promise<void>): () => void {
-    const signal = options.signal
-      ? AbortSignal.any([options.signal, this.environment.signal])
-      : this.environment.signal;
-    return this.compute.onPayload({ ...options, signal }, (payload) =>
-      callback(payload instanceof Error ? humanize(payload) : payload)
-    );
   }
 
   async listSecrets(options?: SecretOptions): Promise<string[]> {

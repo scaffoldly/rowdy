@@ -1,15 +1,5 @@
 import type { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
-import type {
-  AwsOptions,
-  FileRange,
-  IPayloadProvider,
-  ISecretProvider,
-  Runtime,
-  SandboxMetadata,
-  SandboxPayload,
-  SandboxUrl,
-  SecretOptions,
-} from '..';
+import type { AwsOptions, FileRange, ISecretProvider, Runtime, SandboxMetadata, SandboxUrl, SecretOptions } from '..';
 import type { ExecSpec } from '../../routes';
 import type { Logger } from '../../log';
 
@@ -41,10 +31,7 @@ export type ComputeSpec = {
  * One sandbox on a runtime: what its runtime's `create`, `lookup` and `list` resolve to. Its fields say what it was when
  * last asked, and `metadata()` asks again.
  */
-export interface ISandboxCompute<R extends string = Runtime>
-  extends Readonly<SandboxMetadata<R>>,
-    ISecretProvider,
-    IPayloadProvider {
+export interface ISandboxCompute<R extends string = Runtime> extends Readonly<SandboxMetadata<R>>, ISecretProvider {
   /** Whether `stop` works here, so an interrupt can use it. */
   readonly stoppable: boolean;
   /**
@@ -226,11 +213,7 @@ export abstract class SandboxCompute<
   abstract putSecret(name: string, value: string | null, options?: SecretOptions): Promise<void>;
   /** Resolves with the names of its secrets. A runtime without secrets rejects with a `SandboxError`. */
   abstract listSecrets(options?: SecretOptions): Promise<string[]>;
-  /**
-   * Calls `callback` with its env and secrets now, then on each change through this compute. A runtime without secrets
-   * throws a `SandboxError`.
-   */
-  abstract onPayload(options: SecretOptions, callback: (payload: SandboxPayload | Error) => Promise<void>): () => void;
+
   /**
    * Writes `content` to `path`, replacing what was there, with `mode` if given, and resolves when it's written. A
    * runtime without files rejects with a `SandboxError`.

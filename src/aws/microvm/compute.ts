@@ -56,7 +56,6 @@ import {
   race,
   retry,
   BehaviorSubject,
-  NEVER,
 } from 'rxjs';
 import type { AwsOptions, FileRange, SandboxMetadata, SandboxPayload, SandboxUrl, SecretOptions } from '../../sandbox';
 import { Exec, ExecOutput, ExecOutputOptions } from '../../api/types';
@@ -803,65 +802,6 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
 
   async listSecrets(options?: SecretOptions): Promise<string[]> {
     return this.getPayload(options).then(({ secrets }) => Object.keys(secrets));
-  }
-
-  // A class's @Trace passes over a method that's neither async nor Observable.
-  @Trace
-  onPayload(options: SecretOptions, callback: (payload: SandboxPayload | Error) => Promise<void>): () => void {
-    const { signal } = options;
-    const subscription = from(this.getPayload(options))
-      .pipe(
-        // Then each change written through this compute.
-        switchMap(() => this.payload$),
-        filter((payload): payload is SandboxPayload => payload !== undefined),
-        // Copies with no prototype: a caller's changes never reach what's kept, and no name finds what every object has.
-        map(({ env, secrets }): SandboxPayload | Error => ({
-          env: Object.assign(Object.create(null), env) as Record<string, string>,
-          secrets: Object.assign(Object.create(null), secrets) as Record<string, string>,
-        })),
-        // Its error, last, never with what was read.
-        catchError((error) => {
-          this.log.warn('Sandbox Payload Unread', { error: `${error?.message ?? error}` });
-          return of(error instanceof Error ? error : new Error(String(error)));
-        }),
-        takeUntil(signal ? iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')) : NEVER),
-        // One at a time, each once the callback before it has settled. One that rejects is only logged.
-        concatMap((payload) =>
-          defer(() => this.called(callback, payload)).pipe(
-            catchError((error) => {
-              this.log.warn('Sandbox Payload Callback Failed', { error: `${error?.message ?? error}` });
-              return EMPTY;
-            })
-          )
-        )
-      )
-      .subscribe();
-    return () => subscription.unsubscribe();
-  }
-
-  /** Calls `callback` with `payload`, as onPayload does: a span each. */
-  // A payload's values never reach a log.
-  @Redact({
-    args: (callback: unknown, payload: SandboxPayload | Error) => [
-      callback,
-      payload instanceof Error ? payload : '[payload]',
-    ],
-  })
-  // How many of each it was given, or the error's name, never names or values.
-  @Attributes({
-    args: (_callback: unknown, payload: SandboxPayload | Error) =>
-      payload instanceof Error
-        ? { 'rowdy.payload.error': payload.name }
-        : {
-            'rowdy.payload.env.count': Object.keys(payload.env).length,
-            'rowdy.payload.secrets.count': Object.keys(payload.secrets).length,
-          },
-  })
-  private async called(
-    callback: (payload: SandboxPayload | Error) => Promise<void>,
-    payload: SandboxPayload | Error
-  ): Promise<void> {
-    return callback(payload);
   }
 
   /** Its env and secrets: read once, then as last read or written here. */

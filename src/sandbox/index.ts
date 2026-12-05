@@ -267,22 +267,10 @@ export interface ISecretProvider {
   listSecrets(options?: SecretOptions): Promise<string[]>;
 }
 
-/** A sandbox's env and secrets, read back: the only way to read a secret's value. */
-export interface IPayloadProvider {
-  /**
-   * Calls `callback` at once with its env and secrets as they are now, then each time they change through this same
-   * handle, until the returned function is called or `options.signal` aborts. A change made elsewhere, by another
-   * handle or process, isn't seen. Each payload's objects have no prototype, so no name finds what every object has.
-   * A read that fails is called back as an `Error`, and nothing is called back after it.
-   */
-  onPayload(options: SecretOptions, callback: (payload: SandboxPayload | Error) => Promise<void>): () => void;
-}
-
 export interface Sandbox<R extends string = Runtime>
   extends Readonly<SandboxMetadata<R>>,
     AsyncDisposable,
-    ISecretProvider,
-    IPayloadProvider {
+    ISecretProvider {
   /** Resolves when the command exits, whatever its exit code; rejects only if it could not run. */
   runCommand(cmd: string, args?: string[], options?: RunCommandOptions): Promise<CommandFinished>;
   /** Resolves once the command has started, with its handle. */
