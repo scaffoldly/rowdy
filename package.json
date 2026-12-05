@@ -63,7 +63,7 @@
     "start:dev": "tsx src/index.ts",
     "clean": "rm -rf dist",
     "prepublishOnly": "yarn clean && yarn build",
-    "prepare": "test ! -f tsup.config.ts || tsup",
+    "prepare": "test ! -f tsup.config.ts || tsup --silent",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "jest": "NODE_OPTIONS='--experimental-vm-modules --trace-warnings' jest",
