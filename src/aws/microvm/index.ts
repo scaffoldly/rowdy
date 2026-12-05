@@ -877,9 +877,9 @@ export class MicrovmImage extends AwsResource {
               PROPAGATION
             )
           ),
-          // A prebuilt image's tags say what its newest version is built from: an update leaves them as they were, and
-          // tagging adds and replaces but never removes. Every one is from its spec, so a key its newest version's
-          // tags lack, like a layer it no longer has, goes; AWS's own aws: keys are never touched.
+          // A prebuilt image's tags are its newest version's spec. UpdateMicrovmImage keeps an image's tags, and
+          // TagResource adds and replaces but never removes, so a key those tags lack is untagged. AWS's aws: keys
+          // are never touched.
           switchMap((created) =>
             iif(
               () => !!image && !!spec.description && !!spec.tags,
