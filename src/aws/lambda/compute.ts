@@ -364,8 +364,4 @@ export class LambdaCompute extends SandboxCompute<'aws.lambda', LambdaRuntime> {
   async listSecrets(): Promise<string[]> {
     throw new SandboxError('secrets are not implemented on runtime aws.lambda');
   }
-
-  onPayload(): () => void {
-    throw new SandboxError('secrets are not implemented on runtime aws.lambda');
-  }
 }
