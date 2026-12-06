@@ -227,6 +227,7 @@ export class MicrovmImage extends AwsResource {
   private Name = new BehaviorSubject<string>('sandbox');
   private Image = new BehaviorSubject<string>(DEFAULTS.image);
   private LayersFrom = new BehaviorSubject<string[]>([]);
+  private Entrypoint = new BehaviorSubject<string[]>([...ROWDY_ENTRYPOINT]);
   private Timeout = new BehaviorSubject<number>(DEFAULTS.timeout);
   private Memory = new BehaviorSubject<number>(DEFAULTS.memory);
   private Environment = new BehaviorSubject<Record<string, string>>({});
@@ -303,9 +304,11 @@ export class MicrovmImage extends AwsResource {
     return this;
   }
 
-  withImage(image: string, layersFrom: string[] = []): this {
+  /** `entrypoint` is its image's ENTRYPOINT, and part of a prebuilt image's spec: `[]` is the image's own. */
+  withImage(image: string, layersFrom: string[] = [], entrypoint: string[] = [...ROWDY_ENTRYPOINT]): this {
     this.Image.next(image);
     this.LayersFrom.next(layersFrom);
+    this.Entrypoint.next(entrypoint);
     return this;
   }
 
@@ -418,8 +421,9 @@ export class MicrovmImage extends AwsResource {
               tap((pulled) => {
                 this.Pulled.next(pulled);
                 this.ImageUri.next(pulled.ImageUri);
+                const entrypoint = this.Entrypoint.getValue();
                 this.Dockerfile.next(
-                  `FROM ${pulled.ImageUri}\n${ROWDY_ENTRYPOINT.length ? `ENTRYPOINT ${JSON.stringify(ROWDY_ENTRYPOINT)}\n` : ''}`
+                  `FROM ${pulled.ImageUri}\n${entrypoint.length ? `ENTRYPOINT ${JSON.stringify(entrypoint)}\n` : ''}`
                 );
               })
             ),
@@ -673,7 +677,8 @@ export class MicrovmImage extends AwsResource {
     }).pipe(
       map(({ pulled, base: { imageArn: baseImageArn, imageVersion: baseImageVersion }, from }) => {
         const { Image, Source, Layers = [] } = pulled;
-        const Dockerfile = `FROM ${pulled.ImageUri}\n${ROWDY_ENTRYPOINT.length ? `ENTRYPOINT ${JSON.stringify(ROWDY_ENTRYPOINT)}\n` : ''}`;
+        const entrypoint = this.Entrypoint.getValue();
+        const Dockerfile = `FROM ${pulled.ImageUri}\n${entrypoint.length ? `ENTRYPOINT ${JSON.stringify(entrypoint)}\n` : ''}`;
         if (!Source?.digest) {
           throw new Error(`${Image} has no ${Platform} digest to name its image by`);
         }
@@ -684,7 +689,7 @@ export class MicrovmImage extends AwsResource {
           sha256: Source.digest.replace(/^sha256:/, ''),
           platform: Platform,
           layers: Layers.map(({ from, digest }) => `${from}@${digest}`),
-          entrypoint: ROWDY_ENTRYPOINT,
+          entrypoint,
           baseImageArn,
           baseImageVersion,
           architecture,

@@ -277,8 +277,10 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
     if (memory !== undefined && !(SANDBOX_MEMORY as readonly number[]).includes(memory)) {
       throw new RangeError(`memory must be one of ${SANDBOX_MEMORY.join(', ')}, got ${memory}`);
     }
-    if (env !== undefined && Object.keys(env).length > 50) {
-      throw new RangeError(`env must have at most 50 variables, got ${Object.keys(env).length}`);
+    // ROWDY_ENTRYPOINT is its image's, not one of its VM's variables.
+    const variables = Object.keys(env ?? {}).filter((key) => key !== 'ROWDY_ENTRYPOINT').length;
+    if (variables > 50) {
+      throw new RangeError(`env must have at most 50 variables, got ${variables}`);
     }
     Object.entries(meta ?? {}).forEach(([key, value]) => {
       if (typeof value !== 'string' || !TAG_KEY_REGEX.test(`${META_TAG}${key}`) || !TAG_VALUE_REGEX.test(value)) {
@@ -348,9 +350,12 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     { image, name, timeout, memory, env, meta, layersFrom, wait }: ComputeSpec,
     signal: AbortSignal
   ): Promise<this> {
+    // ROWDY_ENTRYPOINT in its env is its image's, as the process's is a Prebuild's, and not its VM's.
+    const { ROWDY_ENTRYPOINT: entrypoint, ...rest } = env ?? {};
+    const vmEnv = env && rest;
     this.image
       .withName(name)
-      .withImage(image, layersFrom)
+      .withImage(image, layersFrom, entrypoint?.split(' ').filter(Boolean))
       .withTimeout(timeout)
       .withMemory(memory)
       .withMeta(meta)
@@ -401,7 +406,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         if (!found) {
           // Built and waited for, it runs as one from a prebuilt image does; not waited for, its first command starts it.
           // Either way its VM gets its env from its payload, never its image.
-          return this.writePayload(name, (payload) => ({ ...payload, env }), { signal }).pipe(
+          return this.writePayload(name, (payload) => ({ ...payload, env: vmEnv }), { signal }).pipe(
             switchMap(() => this.image.observe()),
             last(),
             switchMap(() => (wait ? this.vm() : of(undefined))),
@@ -417,7 +422,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
           bucket: ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER),
           // No execution role: code in the VM could read a role's credentials, and with none it has nothing to use.
           // Its payload by its own name: its record, which a later VM is found by, is made after.
-          run: this.writePayload(name, (payload) => ({ ...payload, env }), { signal }).pipe(
+          run: this.writePayload(name, (payload) => ({ ...payload, env: vmEnv }), { signal }).pipe(
             switchMap((payload) =>
               this.runVM({ imageIdentifier: imageArn, imageVersion, idle: timeout / 1000, payload })
             ),
