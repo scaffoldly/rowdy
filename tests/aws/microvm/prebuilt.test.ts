@@ -1,4 +1,4 @@
-import { lastValueFrom, of } from 'rxjs';
+import { firstValueFrom, lastValueFrom, of } from 'rxjs';
 import { Logger } from '../../../src';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import {
@@ -55,11 +55,14 @@ describe('aws microvm compute from a prebuilt image', () => {
   afterAll(() => Object.assign(POLL, timing.poll) && Object.assign(TERMINATE_POLL, timing.terminate));
   afterEach(() => jest.restoreAllMocks());
 
-  // The name, description and tags a prebuilt image of SPEC has, as --build would give them.
-  const prebuilt = async (): Promise<{ name: string; description: string; tags: Record<string, string> }> => {
+  // The name, description and tags a prebuilt image of SPEC has, as --build would give them, with `entrypoint` as its
+  // process's ROWDY_ENTRYPOINT gives it.
+  const prebuilt = async (
+    entrypoint?: string[]
+  ): Promise<{ name: string; description: string; tags: Record<string, string> }> => {
     const { compute } = setup();
     return lastValueFrom(
-      compute['image'].withImage(SPEC.image, SPEC.layersFrom).withMemory(SPEC.memory).prebuilt(false)
+      compute['image'].withImage(SPEC.image, SPEC.layersFrom, entrypoint).withMemory(SPEC.memory).prebuilt(false)
     );
   };
 
@@ -159,9 +162,10 @@ describe('aws microvm compute from a prebuilt image', () => {
 
   // Answers for the prebuilt image of SPEC, found by its tags, with `versions` built: by default, version 1 of SPEC.
   const built = async (
-    versions?: { imageVersion: string; state: string; description: string }[]
+    versions?: { imageVersion: string; state: string; description: string }[],
+    entrypoint?: string[]
   ): Promise<Record<string, Handler>> => {
-    const { name, description } = await prebuilt();
+    const { name, description } = await prebuilt(entrypoint);
     const imageArn = `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:${name}`;
     return {
       // By its tags, the prebuilt image; by ARN, an image a sandbox built for itself, tagged as one.
@@ -381,6 +385,94 @@ describe('aws microvm compute from a prebuilt image', () => {
       await expect(compute.create(SPEC, new AbortController().signal)).rejects.toThrow('nope');
 
       expect(input(sent, 'TerminateMicrovmCommand')).toEqual({ microvmIdentifier: MICROVM_ID });
+    });
+  });
+
+  describe("with ROWDY_ENTRYPOINT in its env, its image's", () => {
+    // What a build of its own needs, past a prebuilt image's lookup.
+    const building = (): Record<string, Handler> => {
+      let made = false;
+      return {
+        HeadObjectCommand: () => Promise.reject(missing('NotFound')),
+        UpdateAssumeRolePolicyCommand: () => ({}),
+        GetRoleCommand: () => ({ Role: { Arn: `arn:aws:iam::${ACCOUNT}:role/box` } }),
+        CreateMicrovmImageCommand: () => ((made = true), { imageVersion: '1.0' }),
+        GetMicrovmImageCommand: () =>
+          made
+            ? { state: 'CREATED', latestActiveImageVersion: '1.0' }
+            : Promise.reject(missing('ResourceNotFoundException')),
+        ListMicrovmsCommand: () => ({ items: [] }),
+        GetMicrovmCommand: () => ({
+          microvmId: MICROVM_ID,
+          state: 'RUNNING',
+          endpoint: 'vm.example',
+          imageVersion: '1.0',
+        }),
+      };
+    };
+
+    it('starts from the image a Prebuild built with ROWDY_ENTRYPOINT empty when its own is empty', async () => {
+      const { compute, sent } = setup(await built(undefined, []));
+
+      await compute.create({ ...SPEC, env: { ROWDY_ENTRYPOINT: '' } }, new AbortController().signal);
+
+      expect(compute.sandboxId).toBe(MICROVM_ID);
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    });
+
+    it("builds its own when its entrypoint isn't the one that image was built with", async () => {
+      const { compute, sent } = setup({ ...(await built(undefined, [])), ...building() });
+
+      await compute.create(
+        { ...SPEC, env: { ROWDY_ENTRYPOINT: '/usr/local/bin/rowdy --' } },
+        new AbortController().signal
+      );
+
+      expect(names(sent)).toContain('CreateMicrovmImageCommand');
+      expect(await firstValueFrom(compute['image']['Dockerfile'])).toContain(
+        'ENTRYPOINT ["/usr/local/bin/rowdy","--"]'
+      );
+    });
+
+    it("is the process's ROWDY_ENTRYPOINT's when its env has none", async () => {
+      const { compute, sent } = setup({ ...(await built(undefined, [])), ...building() });
+
+      await compute.create(SPEC, new AbortController().signal);
+
+      expect(compute['image']['Entrypoint'].getValue()).toEqual(['/usr/local/bin/rowdy', '--']);
+      expect(names(sent)).toContain('CreateMicrovmImageCommand');
+    });
+
+    it("builds its own with the image's own ENTRYPOINT when empty", async () => {
+      const { compute } = setup({
+        ...(await built([{ imageVersion: '1', state: 'SUCCESSFUL', description: 'sha256:other spec:other' }])),
+        ...building(),
+      });
+
+      await compute.create({ ...SPEC, env: { ROWDY_ENTRYPOINT: '' } }, new AbortController().signal);
+
+      expect(await firstValueFrom(compute['image']['Dockerfile'])).not.toContain('ENTRYPOINT');
+    });
+
+    it("splits it into its words, as the process's is", async () => {
+      const { compute } = setup(await built());
+
+      await compute
+        .create({ ...SPEC, env: { ROWDY_ENTRYPOINT: ' /usr/local/bin/tunneld  -- ' } }, new AbortController().signal)
+        .catch(() => undefined);
+
+      expect(compute['image']['Entrypoint'].getValue()).toEqual(['/usr/local/bin/tunneld', '--']);
+    });
+
+    it("keeps it out of its VM's env", async () => {
+      const { compute, sent } = setup(await built(undefined, []));
+
+      await compute.create({ ...SPEC, env: { ROWDY_ENTRYPOINT: '', FOO: 'bar' } }, new AbortController().signal);
+
+      const payload = sent.find(
+        ({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/payload.json')
+      )!;
+      expect(JSON.parse(`${payload.input.Body}`).env).toEqual({ FOO: 'bar' });
     });
   });
 

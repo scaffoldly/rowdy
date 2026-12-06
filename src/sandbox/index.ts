@@ -61,7 +61,8 @@ export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions
   /**
    * Environment variables for every command; a command's own `env` overrides them. At most 50 on `aws.microvm`. On
    * `aws.lambda`, `HOME` defaults to `/tmp`, the only writable path, and the `XDG_*` base directories to their usual
-   * places under it.
+   * places under it. On `aws.microvm`, `ROWDY_ENTRYPOINT` is its image's ENTRYPOINT, not a command's variable: its
+   * words, or the image's own when empty, as the process's `ROWDY_ENTRYPOINT` is for a prebuilt image's.
    */
   env?: Record<string, string>;
 }

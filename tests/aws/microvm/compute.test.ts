@@ -154,6 +154,12 @@ describe('aws microvm compute', () => {
       expect(() => new MicrovmRuntime().assert({ ...valid, env })).toThrow('at most 50');
     });
 
+    it("doesn't count ROWDY_ENTRYPOINT, its image's, among them", () => {
+      const env = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`K${i}`, 'v']));
+
+      expect(() => new MicrovmRuntime().assert({ ...valid, env: { ...env, ROWDY_ENTRYPOINT: '' } })).not.toThrow();
+    });
+
     it.each<Record<string, string>>([{ 'a/b': 'x' }, { k: 'x'.repeat(257) }, { k: 'no#' }])(
       'refuses meta AWS would not tag: %j',
       (meta) => {
