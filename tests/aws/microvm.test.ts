@@ -281,7 +281,7 @@ describe('aws microvm pipeline', () => {
     });
   });
 
-  it.each(['ready', 'validate', 'run'])('answers the %s hook', async (hook) => {
+  it.each(['ready', 'validate', 'run', 'suspend', 'resume', 'terminate'])('answers the %s hook', async (hook) => {
     const url = await serve();
 
     const response = await fetch(`${url}${HOOKS}/${hook}`, {
@@ -323,7 +323,7 @@ describe('aws microvm pipeline', () => {
     expect(HOOKS_PORT).toBe(32768);
   });
 
-  it.each([`${HOOKS}/suspend`, `${HOOKS}/terminate`, '/ready', '/'])('refuses %s', async (path) => {
+  it.each([`${HOOKS}/hibernate`, `${HOOKS}/`, '/ready', '/'])('refuses %s', async (path) => {
     const url = await serve();
 
     const response = await fetch(`${url}${path}`, { method: 'POST' });

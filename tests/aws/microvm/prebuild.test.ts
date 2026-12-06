@@ -502,6 +502,32 @@ describe('aws microvm prebuild', () => {
     expect(described(other.sent)).not.toBe(described(first.sent));
   });
 
+  it('enables every hook, each for as long as AWS allows', async () => {
+    const { image, sent } = setup();
+
+    await build(image);
+
+    expect(input(sent, 'CreateMicrovmImageCommand').hooks).toEqual({
+      port: 32768,
+      microvmImageHooks: {
+        ready: 'ENABLED',
+        readyTimeoutInSeconds: 120,
+        validate: 'ENABLED',
+        validateTimeoutInSeconds: 120,
+      },
+      microvmHooks: {
+        run: 'ENABLED',
+        runTimeoutInSeconds: 60,
+        suspend: 'ENABLED',
+        suspendTimeoutInSeconds: 60,
+        resume: 'ENABLED',
+        resumeTimeoutInSeconds: 60,
+        terminate: 'ENABLED',
+        terminateTimeoutInSeconds: 60,
+      },
+    });
+  });
+
   it('keeps its whole spec beside its zip', async () => {
     const { image, sent } = setup();
 

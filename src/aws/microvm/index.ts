@@ -166,7 +166,17 @@ const HOOKS = {
     validate: 'ENABLED',
     validateTimeoutInSeconds: 120,
   },
-  microvmHooks: { run: 'ENABLED', runTimeoutInSeconds: 60 },
+  // 60 seconds is AWS's most for each of these.
+  microvmHooks: {
+    run: 'ENABLED',
+    runTimeoutInSeconds: 60,
+    suspend: 'ENABLED',
+    suspendTimeoutInSeconds: 60,
+    resume: 'ENABLED',
+    resumeTimeoutInSeconds: 60,
+    terminate: 'ENABLED',
+    terminateTimeoutInSeconds: 60,
+  },
 } satisfies CreateMicrovmImageCommandInput['hooks'];
 const CAPABILITIES: NonNullable<CreateMicrovmImageCommandInput['additionalOsCapabilities']> = ['ALL'];
 /** AWS's base image rowdy builds on, by the last part of its ARN: another is a different OS under the sandbox. */
