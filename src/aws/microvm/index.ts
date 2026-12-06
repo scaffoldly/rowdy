@@ -157,16 +157,15 @@ export const prebuiltName = ({
 
 const gone = (error: unknown): Observable<never> => (isNotFound(error) ? EMPTY : throwError(() => error));
 
-/** The hooks rowdy's runtime serves in the VM, with how long each may take. */
+/** The hooks rowdy's runtime serves in the VM. Each may take as long as AWS allows it: 3600 seconds or 60. */
 const HOOKS = {
   port: HOOKS_PORT,
   microvmImageHooks: {
     ready: 'ENABLED',
-    readyTimeoutInSeconds: 120,
+    readyTimeoutInSeconds: 3600,
     validate: 'ENABLED',
-    validateTimeoutInSeconds: 120,
+    validateTimeoutInSeconds: 3600,
   },
-  // 60 seconds is AWS's most for each of these.
   microvmHooks: {
     run: 'ENABLED',
     runTimeoutInSeconds: 60,

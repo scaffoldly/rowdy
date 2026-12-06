@@ -511,9 +511,9 @@ describe('aws microvm prebuild', () => {
       port: 32768,
       microvmImageHooks: {
         ready: 'ENABLED',
-        readyTimeoutInSeconds: 120,
+        readyTimeoutInSeconds: 3600,
         validate: 'ENABLED',
-        validateTimeoutInSeconds: 120,
+        validateTimeoutInSeconds: 3600,
       },
       microvmHooks: {
         run: 'ENABLED',
