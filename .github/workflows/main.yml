@@ -7,9 +7,6 @@ on:
       - dependabot/**,
       - grpc
       - grpc/**
-  pull_request_target:
-    branches:
-      - main
   workflow_dispatch: {}
 
 permissions: write-all
@@ -111,7 +108,6 @@ jobs:
     name: Generate Pre-release Version
     if: |
       success() &&
-      github.event_name != 'pull_request_target' &&
       !contains(github.event.head_commit.message, '[skip-prerelease]')
 
     outputs:
