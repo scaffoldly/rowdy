@@ -464,6 +464,20 @@ describe('aws microvm compute from a prebuilt image', () => {
       expect(compute['image']['Entrypoint'].getValue()).toEqual(['/usr/local/bin/tunneld', '--']);
     });
 
+    it('starts from the image a Prebuild built with an older rowdy layer when its own is empty', async () => {
+      const { compute, sent } = setup(await built(undefined, []));
+      jest
+        .spyOn(compute['environment'].images, 'pullImage')
+        .mockReturnValue(
+          of({ ...PULLED, Layers: [{ from: 'ghcr.io/scaffoldly/rowdy:beta', digest: `sha256:${'f'.repeat(64)}` }] })
+        );
+
+      await compute.create({ ...SPEC, env: { ROWDY_ENTRYPOINT: '' } }, new AbortController().signal);
+
+      expect(compute.sandboxId).toBe(MICROVM_ID);
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    });
+
     it("keeps it out of its VM's env", async () => {
       const { compute, sent } = setup(await built(undefined, []));
 

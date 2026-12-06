@@ -175,8 +175,9 @@ const BASE_IMAGE = 'al2023-1';
 /**
  * What a prebuilt image is built from, as its build-spec hash covers it. Its image goes in by its platform digest, not
  * the tag it was asked for by, so a caller asking by any tag, or by digest, matches it. Its layers go in by reference
- * and digest, so a sandbox runs only the layers it resolved, and a layer pushed since is a new version. rowdy's
- * version and ECR copy are in its tags, outside the hash.
+ * and digest, so a sandbox runs only the layers it resolved, and a layer pushed since is a new version. With an empty
+ * entrypoint, the image's own, rowdy never runs in it, so rowdy's own layer is left out and a rowdy release isn't a new
+ * version. rowdy's version, every layer and its ECR copy are in its tags, outside the hash.
  */
 export type PrebuildSpec = {
   registry: string;
@@ -688,7 +689,23 @@ export class MicrovmImage extends AwsResource {
           name: Source.name,
           sha256: Source.digest.replace(/^sha256:/, ''),
           platform: Platform,
-          layers: Layers.map(({ from, digest }) => `${from}@${digest}`),
+          // ROWDY'S OWN LAYER IS IN THE HASH ONLY WHEN ROWDY IS THE ENTRYPOINT.
+          //
+          // - entrypoint [] (ROWDY_ENTRYPOINT=""): the image runs its own ENTRYPOINT (e.g. tunneld as PID 1). rowdy
+          //   never runs in the VM, so its layer is inert. It's left out of the hash, so a rowdy release, which moves
+          //   rowdy:beta's digest, doesn't change the spec, and a create still matches the prebuilt image built
+          //   before it.
+          // - any other entrypoint (rowdy as PID 1): the in-VM rowdy serves the hooks, /run and its payload,
+          //   /rowdy/exec and /rowdy/files to the host's SDK, so its version has to be the one the SDK resolved. Its
+          //   layer stays in the hash, and a rowdy release is a new version.
+          //
+          // The layer still ships in the image either way, and every layer, rowdy's included, is still tagged
+          // (layer.N), outside the hash. entrypoint is itself in the spec, so a create and a Prebuild agree on which
+          // case applies. This changes every prebuilt image's hash: Prebuild's CLI (npm @beta) has to compute it the
+          // same way as the SDK that looks it up.
+          layers: Layers.filter(({ from }) => entrypoint.length || from !== ROWDY_LAYERS).map(
+            ({ from, digest }) => `${from}@${digest}`
+          ),
           entrypoint,
           baseImageArn,
           baseImageVersion,
