@@ -20,7 +20,7 @@ const log = root.child('microvm');
 export { EXEC_FILES, EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT };
 
 const HOOKS_PATH = '/aws/lambda-microvms/runtime/v1/';
-const HOOKS: ReadonlySet<string> = new Set(['ready', 'validate', 'run']);
+const HOOKS: ReadonlySet<string> = new Set(['ready', 'validate', 'run', 'suspend', 'resume', 'terminate']);
 
 export class MicrovmPipeline extends Pipeline {
   public readonly imageArn: string | undefined = process.env.AWS_LAMBDA_MICROVM_IMAGE_ARN;

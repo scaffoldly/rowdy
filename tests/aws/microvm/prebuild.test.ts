@@ -452,6 +452,82 @@ describe('aws microvm prebuild', () => {
     expect(named(other.sent).description).not.toBe(named(first.sent).description);
   });
 
+  describe("with the image's own entrypoint, rowdy never runs in it", () => {
+    const pushed = { ...ROWDY, digest: `sha256:${'f'.repeat(64)}` };
+    const own = (image: MicrovmImage): MicrovmImage =>
+      image.withImage('ghcr.io/tunneld-it/ubuntu:latest', ['ghcr.io/tunneld-it/tunneld:latest'], []);
+
+    it('describes the same spec the same, whatever rowdy layer it has', async () => {
+      const first = setup();
+      const other = setup({}, { ...PULLED, Layers: [pushed, TUNNELD] });
+
+      await Promise.all([build(own(first.image)), build(own(other.image))]);
+
+      const described = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').description;
+      expect(described(other.sent)).toBe(described(first.sent));
+    });
+
+    it('describes it anew for any other layer pushed since', async () => {
+      const first = setup();
+      const other = setup({}, { ...PULLED, Layers: [ROWDY, { ...TUNNELD, digest: `sha256:${'e'.repeat(64)}` }] });
+
+      await Promise.all([build(own(first.image)), build(own(other.image))]);
+
+      const described = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').description;
+      expect(described(other.sent)).not.toBe(described(first.sent));
+    });
+
+    it('still tags every layer it was built with, rowdy first', async () => {
+      const { image, sent } = setup();
+
+      await build(own(image));
+
+      const { name } = input(sent, 'CreateMicrovmImageCommand') as { name: string };
+      const spec = sent.find((s) => s.name === 'PutObjectCommand' && s.input.Key === `${name}/spec.json`)!.input;
+      expect(JSON.parse(spec.Body as string)).toMatchObject({
+        layers: [`${TUNNELD.from}@${TUNNELD.digest}`],
+        entrypoint: [],
+        tags: { 'layer.0': `${ROWDY.from}@${ROWDY.digest}`, 'layer.1': `${TUNNELD.from}@${TUNNELD.digest}` },
+      });
+    });
+  });
+
+  it('describes it anew for a rowdy layer pushed since, with rowdy its entrypoint', async () => {
+    const first = setup();
+    const other = setup({}, { ...PULLED, Layers: [{ ...ROWDY, digest: `sha256:${'f'.repeat(64)}` }, TUNNELD] });
+
+    await Promise.all([build(first.image), build(other.image)]);
+
+    const described = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').description;
+    expect(described(other.sent)).not.toBe(described(first.sent));
+  });
+
+  it('enables every hook, each for as long as AWS allows', async () => {
+    const { image, sent } = setup();
+
+    await build(image);
+
+    expect(input(sent, 'CreateMicrovmImageCommand').hooks).toEqual({
+      port: 32768,
+      microvmImageHooks: {
+        ready: 'ENABLED',
+        readyTimeoutInSeconds: 3600,
+        validate: 'ENABLED',
+        validateTimeoutInSeconds: 3600,
+      },
+      microvmHooks: {
+        run: 'ENABLED',
+        runTimeoutInSeconds: 60,
+        suspend: 'ENABLED',
+        suspendTimeoutInSeconds: 60,
+        resume: 'ENABLED',
+        resumeTimeoutInSeconds: 60,
+        terminate: 'ENABLED',
+        terminateTimeoutInSeconds: 60,
+      },
+    });
+  });
+
   it('keeps its whole spec beside its zip', async () => {
     const { image, sent } = setup();
 
