@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { strFromU8, unzipSync } from 'fflate';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import { CdkInstrumentation, Logger } from '../../../src/log';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -718,6 +718,50 @@ describe('aws microvm compute', () => {
         await expect(create(compute)).rejects.toThrow(/at most 16384 bytes as base64 JSON/);
         expect(written(sent)).toBeUndefined();
         expect(names(sent)).not.toContain('RunMicrovmCommand');
+      });
+    });
+
+    describe('a create that fails', () => {
+      const deleted = (sent: Sent[]): unknown[] =>
+        sent.filter(({ name }) => name === 'DeleteObjectCommand').map(({ input }) => input);
+      const BUCKET: Record<string, Handler> = {
+        ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-a' }] }),
+        GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        DeleteObjectCommand: () => ({}),
+      };
+
+      it("stores no env for an image that can't be pulled", async () => {
+        const { compute, sent } = setup(BUCKET);
+        jest
+          .spyOn(compute['environment'].images, 'pullImage')
+          .mockReturnValue(throwError(() => new Error('no such image')));
+
+        await expect(create(compute)).rejects.toThrow('no such image');
+
+        expect(written(sent)).toBeUndefined();
+      });
+
+      it('removes its env when AWS made no image, which leaves no sandbox to delete', async () => {
+        const { compute, sent } = setup({
+          ...BUCKET,
+          CreateMicrovmImageCommand: () => Promise.reject(missing('ServiceQuotaExceededException')),
+        });
+
+        await expect(create(compute)).rejects.toMatchObject({ name: 'ServiceQuotaExceededException' });
+
+        expect(deleted(sent)).toEqual([{ Bucket: 'rowdy-sandboxes-a', Key: PAYLOAD }]);
+      });
+
+      it('keeps its env when its image is there, a sandbox that can be created again or deleted', async () => {
+        const { compute, sent } = setup({
+          ...BUCKET,
+          GetMicrovmImageVersionCommand: () => ({ state: 'FAILED', stateReason: 'bad' }),
+        });
+
+        await expect(create(compute)).rejects.toThrow('failed to build');
+
+        expect(written(sent)).toBeDefined();
+        expect(deleted(sent)).toEqual([]);
       });
     });
 
@@ -1688,6 +1732,22 @@ describe('aws microvm compute', () => {
         });
         expect(input(sent, 'DeleteLogGroupCommand')).toEqual({ logGroupName: '/aws/lambda-microvms/sandbox-box' });
         expect(input(sent, 'DeleteMicrovmImageCommand')).toEqual({ imageIdentifier: IMAGE_ARN });
+      });
+
+      it('removes its env and secrets, while its image is still there to repeat the delete', async () => {
+        const { compute, sent } = deleting({
+          ListBucketsCommand: () => ({ Buckets: [{ Name: 'rowdy-sandboxes-abc' }] }),
+          GetBucketTaggingCommand: () => ({ TagSet: [{ Key: 'rowdy:owner', Value: 'rowdy-sandboxes' }] }),
+        });
+
+        await remove(compute);
+
+        const payload = sent.findIndex(
+          ({ name, input }) => name === 'DeleteObjectCommand' && input.Key === 'sandbox-box/payload.json'
+        );
+        expect(sent[payload]?.input).toEqual({ Bucket: 'rowdy-sandboxes-abc', Key: 'sandbox-box/payload.json' });
+        expect(payload).toBeGreaterThan(names(sent).indexOf('TerminateMicrovmCommand'));
+        expect(payload).toBeLessThan(names(sent).indexOf('DeleteMicrovmImageCommand'));
       });
 
       it('waits for its VMs to finish terminating before the image goes', async () => {

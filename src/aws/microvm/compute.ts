@@ -120,6 +120,20 @@ export type PrebuiltRecord = {
 /** Where a sandbox started from a prebuilt image is kept, by its VM's id. */
 export const RECORDS = 'sandboxes/';
 
+/** Where a sandbox's payload is kept, by its id. */
+const payloadKey = (sandboxId: string): string => `${sandboxId}/payload.json`;
+
+/** A payload as RunMicrovm takes it, the base64 of its JSON. Throws for one past what a run hook takes. */
+const toRunHookPayload = (payload: SandboxPayload): string => {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64');
+  if (encoded.length > RUN_HOOK_PAYLOAD) {
+    throw new SandboxError(
+      `A sandbox's env and secrets are at most ${RUN_HOOK_PAYLOAD} bytes as base64 JSON, not ${encoded.length}`
+    );
+  }
+  return encoded;
+};
+
 /** A sandbox started from a prebuilt image is named for its VM. */
 const MICROVM_ID = /^microvm-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -354,8 +368,10 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     signal: AbortSignal
   ): Promise<this> {
     // ROWDY_ENTRYPOINT in its env is its image's, as the process's is a Prebuild's, and not its VM's.
-    const { ROWDY_ENTRYPOINT: entrypoint, ...rest } = env ?? {};
-    const vmEnv = env && rest;
+    const { ROWDY_ENTRYPOINT: entrypoint, ...vmEnv } = env ?? {};
+    const initialPayload: SandboxPayload = { env: vmEnv, secrets: {} };
+    // Refused before anything is made.
+    toRunHookPayload(initialPayload);
     this.image
       .withName(name)
       .withImage(image, layersFrom, entrypoint?.split(' ').filter(Boolean))
@@ -410,9 +426,22 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         if (!found) {
           // Built and waited for, it runs as one from a prebuilt image does; not waited for, its first command starts it.
           // Either way its VM gets its env from its payload, never its image.
-          return this.writePayload(name, (payload) => ({ ...payload, env: vmEnv }), { signal }).pipe(
-            switchMap(() => this.image.observe()),
+          let payloadStored = false;
+          return this.image.observe().pipe(
+            // First once its image is pulled, before AWS makes it: stored any sooner, a failed pull would leave it behind.
+            concatMap((image) => {
+              if (payloadStored) return of(image);
+              payloadStored = true;
+              return this.writePayload(name, (payload) => ({ ...payload, env: vmEnv }), { signal });
+            }),
             last(),
+            // With no image there's no sandbox, so nothing would ever delete its payload.
+            catchError((error) =>
+              concat(
+                payloadStored ? this.deletePayloadWithoutImage(name) : EMPTY,
+                throwError(() => error)
+              )
+            ),
             switchMap(() => (wait ? this.vm() : of(undefined))),
             map(() => this)
           );
@@ -425,13 +454,13 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         return forkJoin({
           bucket: ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER),
           // No execution role: code in the VM could read a role's credentials, and with none it has nothing to use.
-          // Its payload by its own name: its record, which a later VM is found by, is made after.
-          run: this.writePayload(name, (payload) => ({ ...payload, env: vmEnv }), { signal }).pipe(
-            switchMap((payload) =>
-              this.runVM({ imageIdentifier: imageArn, imageVersion, idle: timeout / 1000, payload })
-            ),
-            tap(({ microvmId }) => (started = microvmId))
-          ),
+          // Its one VM never starts again, so its env is stored nowhere.
+          run: this.runVM({
+            imageIdentifier: imageArn,
+            imageVersion,
+            idle: timeout / 1000,
+            payload: initialPayload,
+          }).pipe(tap(({ microvmId }) => (started = microvmId))),
         }).pipe(
           switchMap(({ bucket, run: { microvmId: microvmIdentifier } }) =>
             (wait
@@ -817,7 +846,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     }
     return lastValueFrom(
       this.writePayload(
-        this.record?.name ?? this.sandboxId,
+        this.sandboxId,
         (payload) => ({
           ...payload,
           // A null one is removed.
@@ -857,7 +886,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         switchMap((cached) =>
           cached
             ? of(cached)
-            : this.readPayload(this.record?.name ?? this.sandboxId, options).pipe(
+            : this.readPayload(this.sandboxId, options).pipe(
                 map(({ payload }) => payload),
                 tap((payload) => this.payload$.next(payload))
               )
@@ -870,7 +899,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
 
   /**
    * The sandbox `name`'s payload, `{name}/payload.json` beside what rowdy keeps for it, and its ETag; empty with none,
-   * and with no sandbox bucket unless `create` makes one.
+   * and with no sandbox bucket unless `create` makes one. One started from a prebuilt image has only its secrets there.
    */
   // A payload's values never reach a log.
   @Redact(() => '[payload]')
@@ -879,7 +908,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     options?: SecretOptions & { create?: boolean }
   ): Observable<{ Bucket?: string; ETag?: string; payload: SandboxPayload }> {
     const abortSignal = options?.signal;
-    const Key = `${name}/payload.json`;
+    const Key = payloadKey(name);
     return ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER, options?.create ?? false).pipe(
       switchMap((Bucket) =>
         defer(() => this.s3.send(new GetObjectCommand({ Bucket, Key }), { abortSignal })).pipe(
@@ -897,6 +926,26 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         )
       ),
       defaultIfEmpty({ Bucket: undefined, ETag: undefined, payload: { env: {}, secrets: {} } })
+    );
+  }
+
+  /** Deletes the sandbox `name`'s payload, if it has one, then completes. */
+  private deletePayload(name: string): Observable<never> {
+    return ownedBucket(this.s3, this.log, BUCKET_PREFIX, BUCKET_OWNER, false).pipe(
+      switchMap((Bucket) => this.s3.send(new DeleteObjectCommand({ Bucket, Key: payloadKey(name) }))),
+      ignoreElements()
+    );
+  }
+
+  /** Deletes the payload of the sandbox `name` when AWS has no image of it. One it can't delete is only logged. */
+  private deletePayloadWithoutImage(name: string): Observable<never> {
+    return defer(() => this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier: this.imageArn }))).pipe(
+      ignoreElements(),
+      catchError((error) => (isNotFound(error) ? this.deletePayload(name) : throwError(() => error))),
+      catchError((error) => {
+        this.log.warn('Sandbox Cleanup Failed', { error });
+        return EMPTY;
+      })
     );
   }
 
@@ -919,27 +968,18 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     options?: SecretOptions
   ): Observable<SandboxPayload> {
     const abortSignal = options?.signal;
-    const Key = `${name}/payload.json`;
+    const Key = payloadKey(name);
     return this.readPayload(name, { ...options, create: true }).pipe(
       switchMap(({ Bucket, ETag, payload }) => {
         const changed = change(payload);
-        const Body = JSON.stringify(changed);
-        // As RunMicrovm takes it, base64, so a VM always starts with it.
-        const encoded = Buffer.from(Body).toString('base64').length;
-        if (encoded > RUN_HOOK_PAYLOAD) {
-          return throwError(
-            () =>
-              new SandboxError(
-                `A sandbox's env and secrets are at most ${RUN_HOOK_PAYLOAD} bytes as base64 JSON, not ${encoded}`
-              )
-          );
-        }
+        // Refused past what RunMicrovm takes, so a VM always starts with it.
+        toRunHookPayload(changed);
         return from(
           this.s3.send(
             new PutObjectCommand({
               Bucket,
               Key,
-              Body,
+              Body: JSON.stringify(changed),
               ContentType: 'application/json',
               // Its meta as tags, under the prefix a sandbox image's meta has.
               ...(options?.meta &&
@@ -1153,10 +1193,13 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
   async delete(): Promise<this> {
     if (this.record) {
       const { bucket: Bucket, microvmId } = this.record;
-      // The prebuilt image is never its to delete: only its VM and its record are its own.
+      // The prebuilt image is never its to delete: only its VM, its secrets and its record are its own. The record last,
+      // so a delete that fails before it can be repeated.
       return lastValueFrom(
         defer(() => this.stop()).pipe(
-          switchMap(() => this.s3.send(new DeleteObjectCommand({ Bucket, Key: `${RECORDS}${microvmId}.json` }))),
+          concatMap(() => [payloadKey(microvmId), `${RECORDS}${microvmId}.json`]),
+          concatMap((Key) => this.s3.send(new DeleteObjectCommand({ Bucket, Key }))),
+          last(),
           map(() => {
             this.snapshot = {
               ...this.snapshot,
@@ -1172,7 +1215,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
     }
     return lastValueFrom(
       defer(() => this.stop()).pipe(
-        switchMap(() => this.image.delete()),
+        switchMap(() => concat(this.deletePayload(this.sandboxId), this.image.delete())),
         last(),
         map(() => {
           this.snapshot = {
@@ -1249,7 +1292,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
           egressNetworkConnectors: [connector('INTERNET_EGRESS')],
           maximumDurationInSeconds: LIFETIME,
           // Base64 of its JSON: a string with nothing in it to escape, in an envelope, a variable or a shell.
-          ...(payload && { runHookPayload: Buffer.from(JSON.stringify(payload)).toString('base64') }),
+          ...(payload && { runHookPayload: toRunHookPayload(payload) }),
           // A quiet command doesn't count as traffic, so it's suspended with the VM.
           idlePolicy: {
             maxIdleDurationSeconds: Math.min(idle, LIFETIME),
@@ -1297,7 +1340,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
             return forkJoin({
               version: from(this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier, imageVersion }))),
               // Read fresh, never cached: another handle's putSecret is in it too.
-              payload: this.readPayload(this.record?.name ?? this.sandboxId).pipe(
+              payload: this.readPayload(this.sandboxId).pipe(
                 map(({ payload }) => payload),
                 tap((payload) => this.payload$.next(payload))
               ),
