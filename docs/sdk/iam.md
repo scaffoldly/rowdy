@@ -213,14 +213,18 @@ Everything the SDK calls for `aws.microvm`, by what it's for.
   sandbox's zip. An S3 ARN names no account, so `aws:ResourceAccount` keeps `rowdy-sandboxes-*` to
   buckets in yours. `s3:PutBucketTagging` and `s3:TagResource` cover a bucket created with tags, whichever
   AWS checks.
-- **Env and secrets:** a microVM sandbox's env and secrets are one file in the sandbox bucket,
-  `{name}/payload.json`, which `SandboxZips` covers. `create` writes its env there, and `putSecret` its
-  secrets, each with `s3:GetObject` and `s3:PutObject`, only over the version it read, and with
-  `s3:PutObjectTagging` too when given `meta`. Starting a VM reads it, and `RunMicrovm` hands it to the VM
-  as its run hook payload. A missing file, or no sandbox bucket, is no env and no secrets, but a host
-  role that can't read or write it can't create a microVM sandbox or start its VM. A sandbox's own role
-  can read only its zip, and a prebuilt sandbox's VM has no role, so code in a VM can't read any
-  sandbox's payload from S3: it has only what its run hook was given.
+- **Env and secrets:** a microVM sandbox's VM gets both as its run hook payload, from `RunMicrovm`. What has
+  to be kept is one file in the sandbox bucket, `{sandbox's name}/payload.json`, which `SandboxZips` covers.
+  - A sandbox with an image of its own keeps its env there, since a later VM starts with it: `create` writes
+    it once the image is pulled, and starting a VM reads it. A missing file, or no sandbox bucket, is no env
+    and no secrets, but a host role that can't read or write it can't create such a sandbox or start its VM.
+  - A sandbox started from a prebuilt image is one VM that never starts again, so its env is never stored.
+  - `putSecret` writes either's secrets there, with `s3:GetObject` and `s3:PutObject`, only over the version it
+    read, and with `s3:PutObjectTagging` too when given `meta`.
+  - `delete()` removes the file with `s3:DeleteObject`, as does a `create` that fails before AWS has made the
+    sandbox's image. A sandbox that's never deleted keeps its file.
+  - A sandbox's own role can read only its zip, and a prebuilt sandbox's VM has no role, so code in a VM can't
+    read any sandbox's payload from S3: it has only what its run hook was given.
 - **ECR:** an image is copied into a repository named after it, like `library/alpine`, so the
   repository ARN can't be narrower than the account.
 - **CloudWatch Logs:** rowdy makes each sandbox's log group, `/aws/lambda-microvms/{name}`, before it

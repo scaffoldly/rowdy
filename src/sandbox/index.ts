@@ -24,7 +24,11 @@ export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions
    * as `WithRuntime` types it.
    */
   runtime?: R;
-  /** The container image to run. Defaults to `scaffoldly/sandbox`. */
+  /**
+   * The container image to run. Defaults to `scaffoldly/sandbox`. On `aws.microvm`, also a microVM image's ARN, as
+   * `Sandbox.build` gives: its newest active version is started as it is, with nothing built. Its memory, layers and
+   * entrypoint are its own, so `memory` and `layersFrom` are refused with it, and `ROWDY_ENTRYPOINT` does nothing.
+   */
   image?: string;
   /**
    * Part of the sandbox's name, `sandbox-{name}-{suffix}`: other characters than letters, digits and `-` become `-`, a
@@ -139,6 +143,35 @@ export interface SandboxMetadata<R extends string = Runtime, T extends Date | st
   startedAt?: T;
   /** When AWS ends the microVM that's up, 8 hours after it started, suspended or not. */
   expiresAt?: T;
+}
+
+/** What `Sandbox.build` takes. */
+export interface SandboxBuildOptions extends RowdyOptions, AwsOptions {
+  /** The container image to copy. An image with no registry comes from `mirror.gcr.io`. */
+  image: string;
+  /**
+   * The first part of the microVM image's name, `{name}-{arch}-{memory}-privileged`. Defaults to the container image's
+   * repository's last part and its tag.
+   */
+  name?: string;
+  /** Memory in megabytes. Fixed when the image is built, so each size is an image of its own. Defaults to 512. */
+  memory?: (typeof SANDBOX_MEMORY)[number];
+  /** The platform to copy, from a multi-platform image. Defaults to `ROWDY_PLATFORM`, or else `linux/amd64`. */
+  platform?: 'linux/amd64' | 'linux/arm64';
+  /** Milliseconds between checks on the build. */
+  pollInterval?: number;
+  /** Stops waiting for the build. One AWS has started goes on. */
+  signal?: AbortSignal;
+}
+
+/** A microVM image, as `Sandbox.build` leaves it. */
+export interface SandboxImage {
+  /** `{name}-{arch}-{memory}-privileged`, the same across its versions. */
+  name: string;
+  /** What `create` takes as its `image`. */
+  arn: string;
+  /** The version built from the container image, by this call or an earlier one. */
+  version: string;
 }
 
 export interface SandboxListOptions<R extends string = Runtime> extends RowdyOptions {
@@ -372,8 +405,19 @@ export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
   ): Promise<Sandbox<N> | undefined>;
 }
 
-export const Sandbox: SandboxFactory<Runtimes> = {
+/** What rowdy's `Sandbox` has besides a `SandboxFactory`'s. */
+export interface SandboxImageBuilder {
+  /**
+   * Copies a container image into ECR as it is, and builds a microVM image from the copy: nothing is added to it, and
+   * its own ENTRYPOINT answers the microVM's lifecycle hooks. Resolves once the image is built, with no sandbox started.
+   * `create` starts a sandbox from it when given its `arn` as `image`.
+   */
+  build(options: SandboxBuildOptions): Promise<SandboxImage>;
+}
+
+export const Sandbox: SandboxFactory<Runtimes> & SandboxImageBuilder = {
   create: (options) => SandboxImpl.create(options),
+  build: (options) => SandboxImpl.build(options),
   get: (lookup) => SandboxImpl.get(lookup),
   list: (options) => SandboxImpl.list(options),
   delete: (lookup) => SandboxImpl.delete(lookup),

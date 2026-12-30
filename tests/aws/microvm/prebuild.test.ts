@@ -477,6 +477,29 @@ describe('aws microvm prebuild', () => {
       expect(described(other.sent)).not.toBe(described(first.sent));
     });
 
+    it("copies its image alone without rowdy's layer, for the same spec", async () => {
+      const withLayer = setup({}, { ...PULLED, Layers: [ROWDY] });
+      const withoutLayer = setup({}, { ...PULLED, Layers: [] });
+      withLayer.image.withImage('ghcr.io/tunneld-it/ubuntu:latest', [], []);
+      withoutLayer.image.withImage('ghcr.io/tunneld-it/ubuntu:latest', [], []).withoutRowdyLayer();
+
+      await Promise.all([build(withLayer.image), build(withoutLayer.image)]);
+
+      expect(withoutLayer.environment.images.pullImage).toHaveBeenCalledWith(
+        'ghcr.io/tunneld-it/ubuntu:latest',
+        expect.objectContaining({ layersFrom: [] })
+      );
+      const described = (sent: Sent[]) => input(sent, 'CreateMicrovmImageCommand').description;
+      expect(described(withoutLayer.sent)).toBe(described(withLayer.sent));
+      expect(Object.keys(tags(withoutLayer.sent)).filter((key) => key.startsWith('layer.'))).toEqual([]);
+    });
+
+    it("refuses to leave out rowdy's layer with rowdy its entrypoint", () => {
+      const { image } = setup();
+
+      expect(() => image.withoutRowdyLayer()).toThrow("needs rowdy's layer");
+    });
+
     it('still tags every layer it was built with, rowdy first', async () => {
       const { image, sent } = setup();
 

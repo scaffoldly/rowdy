@@ -46,7 +46,12 @@ Then it suspends: it isn't billed for compute, only for its snapshot, and it sti
 account's microVM memory quota. The next request resumes it, with its memory and files as they were. AWS
 ends every microVM 8 hours after it started, running or suspended, and that isn't adjustable. A command
 that prints nothing for `timeout` is suspended with the VM, and its output stops until something resumes
-it. Call `stop()` in a `finally`, as above, to end it sooner. MicroVMs run on x86_64 only.
+it. Call `stop()` in a `finally`, as above, to end it sooner. MicroVMs run on
+x86_64, unless `ROWDY_PLATFORM` says otherwise.
+
+`ROWDY_PLATFORM`, in the environment of the process that calls `Sandbox.create`, is the platform an
+`aws.microvm` sandbox's image is copied and built for: `linux/amd64` (the default) or `linux/arm64`, which
+builds for `ARM_64`. It's read as the process starts. A sandbox of another platform is another sandbox.
 
 ## `Sandbox.create`
 
@@ -63,21 +68,21 @@ const sandbox = await Sandbox.create({
 });
 ```
 
-| Option         | Default              |                                                                                                           |
-| -------------- | -------------------- | --------------------------------------------------------------------------------------------------------- |
-| `runtime`      | `aws.microvm`        | See [Runtime](#runtime).                                                                                  |
-| `image`        | `scaffoldly/sandbox` | The container image. An image with no registry comes from `mirror.gcr.io`.                                |
-| `name`         |                      | Part of the sandbox's name, `sandbox-{name}-{suffix}`. See [`Sandbox.get`](#sandboxget).                  |
-| `timeout`      | 15 minutes           | See [Runtime](#runtime).                                                                                  |
-| `memory`       | 512                  | See [Runtime](#runtime).                                                                                  |
-| `env`          |                      | Environment variables for every command.                                                                  |
-| `meta`         |                      | Kept with the sandbox, for `list` and `get` to match. See [Meta](#meta).                                  |
-| `layersFrom`   |                      | Images whose layer goes into the sandbox's image. See [Layers](#layers).                                  |
-| `logLevel`     | `info`               | See [Logging](../sdk.md#logging).                                                                         |
-| `pollInterval` | 5000, 250 to stop    | Milliseconds between checks on a microVM sandbox as it builds, starts or stops. Each is a request to AWS. |
-| `credentials`  | the AWS SDK's chain  | What its AWS clients act as. See [AWS credentials](../sdk.md#aws-credentials).                            |
-| `signal`       |                      | See [Aborting](#aborting).                                                                                |
-| `wait`         | `true`               | Whether `create` waits for the build. See below.                                                          |
+| Option         | Default              |                                                                                                                  |
+| -------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `runtime`      | `aws.microvm`        | See [Runtime](#runtime).                                                                                         |
+| `image`        | `scaffoldly/sandbox` | The container image, or a [microVM image's ARN](#sandboxbuild). One with no registry comes from `mirror.gcr.io`. |
+| `name`         |                      | Part of the sandbox's name, `sandbox-{name}-{suffix}`. See [`Sandbox.get`](#sandboxget).                         |
+| `timeout`      | 15 minutes           | See [Runtime](#runtime).                                                                                         |
+| `memory`       | 512                  | See [Runtime](#runtime).                                                                                         |
+| `env`          |                      | Environment variables for every command.                                                                         |
+| `meta`         |                      | Kept with the sandbox, for `list` and `get` to match. See [Meta](#meta).                                         |
+| `layersFrom`   |                      | Images whose layer goes into the sandbox's image. See [Layers](#layers).                                         |
+| `logLevel`     | `info`               | See [Logging](../sdk.md#logging).                                                                                |
+| `pollInterval` | 5000, 250 to stop    | Milliseconds between checks on a microVM sandbox as it builds, starts or stops. Each is a request to AWS.        |
+| `credentials`  | the AWS SDK's chain  | What its AWS clients act as. See [AWS credentials](../sdk.md#aws-credentials).                                   |
+| `signal`       |                      | See [Aborting](#aborting).                                                                                       |
+| `wait`         | `true`               | Whether `create` waits for the build. See below.                                                                 |
 
 A private image is read with the credentials `docker login` saved for its registry.
 
@@ -454,9 +459,55 @@ no VM is left running. A second Ctrl+C quits straight away, without waiting. A p
 This only applies during a command. Between commands, Ctrl+C ends the process and leaves the VM
 running until `timeout` suspends it, unless the program stops it.
 
+## `Sandbox.build`
+
+Copies a container image into ECR as it is, and builds a microVM image from the copy. No sandbox is
+started.
+
+```ts
+const image = await Sandbox.build({
+  image: 'ghcr.io/tunneld-it/sandbox:nix',
+  name: 'sandbox-nix',
+  memory: 1024,
+});
+// { name: 'sandbox-nix-amd64-1024-privileged', arn: 'arn:aws:lambda:…', version: '1.0' }
+```
+
+| Option         | Default                |                                                                                    |
+| -------------- | ---------------------- | ---------------------------------------------------------------------------------- |
+| `image`        |                        | The container image to copy. An image with no registry comes from `mirror.gcr.io`. |
+| `name`         | its repository and tag | The first part of the image's name, `{name}-{arch}-{memory}-privileged`.           |
+| `memory`       | 512                    | Fixed when the image is built, so each size is an image of its own.                |
+| `platform`     | `ROWDY_PLATFORM`       | `linux/amd64` or `linux/arm64`.                                                    |
+| `pollInterval` | 5000                   | Milliseconds between checks on the build. Each is a request to AWS.                |
+| `credentials`  | the AWS SDK's chain    | What its AWS clients act as. See [AWS credentials](../sdk.md#aws-credentials).     |
+| `signal`       |                        | Stops waiting for the build. One AWS has started goes on.                          |
+
+Nothing is added to the image, rowdy's layer included. Its own `ENTRYPOINT` runs as PID 1, and has to
+answer the microVM's lifecycle hooks on port 32768: the build fails if `ready` or `validate` isn't answered.
+
+It's a [prebuilt image](../runtime.md#prebuilt-microvm-images), named, versioned and tagged as one.
+Building the same image again builds nothing, and resolves to the version there is.
+
+Give `Sandbox.create` its `arn` as the `image` to start a sandbox from it:
+
+```ts
+const sandbox = await Sandbox.create({ image: image.arn });
+```
+
+That starts the image's newest active version, and never builds: with no such image, or no active version, it
+rejects. Any microVM image whose entrypoint answers the hooks works, the CLI's and the Action's among them. The
+image's memory, layers and entrypoint are its own, so `memory` and `layersFrom` are refused with an ARN, and
+`ROWDY_ENTRYPOINT` does nothing. The sandbox is one [from a prebuilt image](#prebuilt-images). `runCommand`,
+`writeFiles` and the rest of what rowdy serves in a sandbox don't work in one from `Sandbox.build`, which has no
+rowdy in it.
+
+`create` also finds it when given the container image it was built from, as for any
+[prebuilt image](#prebuilt-images), with the same `memory`, no `layersFrom` and an empty `ROWDY_ENTRYPOINT`.
+
 ## Prebuilt images
 
-On `aws.microvm`, `Sandbox.create` first looks for an image prebuilt by
+On `aws.microvm`, `Sandbox.create` first looks for an image prebuilt by [`Sandbox.build`](#sandboxbuild) or
 `rowdy create aws microvm --build` from exactly what the sandbox would build (see
 [the runtime docs](../runtime.md#prebuilt-microvm-images)). It reads only manifests to work out the
 image's name, then reads the image by that name. A match starts in seconds instead of building for about
@@ -464,7 +515,7 @@ two minutes. With no match, it builds as before.
 
 A match needs everything that goes into the image to be the same:
 
-- the image and its platform digest
+- the image, its platform (`ROWDY_PLATFORM`) and its platform digest
 - every `layersFrom`, and rowdy's own layer, by digest
 - `memory`
 - `env`

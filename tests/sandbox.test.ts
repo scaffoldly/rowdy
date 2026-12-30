@@ -110,6 +110,9 @@ const _custom = async (
     runtime: firecracker,
   });
   const _rowdy: SandboxFactory = Sandbox;
+  // A factory needs no `build`, which is rowdy's alone.
+  const { create, get, list, delete: remove } = Sandbox;
+  const _factory: SandboxFactory = { create, get, list, delete: remove };
   const _default: 'aws.lambda' | 'aws.microvm' = (await Sandbox.create()).runtime;
 };
 
@@ -2356,8 +2359,8 @@ describe('sandbox', () => {
     });
   });
 
-  it('exposes only create, get, list and delete', () => {
-    expect(Object.keys(Sandbox).sort()).toEqual(['create', 'delete', 'get', 'list']);
+  it('exposes only create, build, get, list and delete', () => {
+    expect(Object.keys(Sandbox).sort()).toEqual(['build', 'create', 'delete', 'get', 'list']);
   });
 
   it('exports its instrumentation as RowdyInstrumentation, the one a sandbox uses', () => {

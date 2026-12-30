@@ -1,4 +1,5 @@
-import { firstValueFrom, lastValueFrom, of } from 'rxjs';
+import { AxiosError, type AxiosResponse } from 'axios';
+import { firstValueFrom, lastValueFrom, of, throwError } from 'rxjs';
 import { Logger } from '../../../src';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import {
@@ -159,6 +160,12 @@ describe('aws microvm compute from a prebuilt image', () => {
 
   const input = (sent: Sent[], name: string): Record<string, unknown> => sent.find((s) => s.name === name)!.input;
   const names = (sent: Sent[]): string[] => sent.map(({ name }) => name);
+  const runHookPayload = (sent: Sent[]): { env: object; secrets: object } =>
+    JSON.parse(Buffer.from(`${input(sent, 'RunMicrovmCommand').runHookPayload}`, 'base64').toString());
+  const payloadKeys = (sent: Sent[], command: string): string[] =>
+    sent
+      .filter(({ name, input }) => name === command && `${input.Key}`.endsWith('/payload.json'))
+      .map(({ input }) => `${input.Key}`);
 
   // Answers for the prebuilt image of SPEC, found by its tags, with `versions` built: by default, version 1 of SPEC.
   const built = async (
@@ -274,19 +281,48 @@ describe('aws microvm compute from a prebuilt image', () => {
       );
     });
 
-    it('keeps its secrets by its own name, never its prebuilt image', async () => {
+    it('hands its env to its VM alone, storing it nowhere', async () => {
+      const { compute, sent } = setup(await built());
+
+      await compute.create({ ...SPEC, env: { TOKEN: 'hunter2' } }, new AbortController().signal);
+
+      expect(runHookPayload(sent)).toEqual({ env: { TOKEN: 'hunter2' }, secrets: {} });
+      expect(payloadKeys(sent, 'PutObjectCommand')).toEqual([]);
+      expect(sent.filter(({ name, input }) => name === 'PutObjectCommand' && /hunter2/.test(`${input.Body}`))).toEqual(
+        []
+      );
+    });
+
+    it('is never given the secrets of another sandbox created with the same options', async () => {
       const { compute, sent } = setup({
         ...(await built()),
-        GetObjectCommand: () => Promise.reject(missing('NoSuchKey')),
+        GetObjectCommand: () => ({
+          Body: { transformToString: async () => JSON.stringify({ env: {}, secrets: { TOKEN: 'another' } }) },
+          ETag: '"e1"',
+        }),
       });
+
+      await compute.create(SPEC, new AbortController().signal);
+
+      expect(runHookPayload(sent).secrets).toEqual({});
+    });
+
+    it('refuses an env past what a run hook takes, starting nothing', async () => {
+      const { compute, sent } = setup(await built());
+
+      await expect(
+        compute.create({ ...SPEC, env: { BIG: 'x'.repeat(12_288) } }, new AbortController().signal)
+      ).rejects.toThrow(/at most 16384 bytes as base64 JSON/);
+      expect(names(sent)).not.toContain('RunMicrovmCommand');
+    });
+
+    it("keeps its secrets by its VM, never by its options or its prebuilt image's name", async () => {
+      const { compute, sent } = setup(await built());
       await compute.create(SPEC, new AbortController().signal);
 
       await compute.putSecret('TOKEN', 'abc');
 
-      const payloads = sent.filter(
-        ({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/payload.json')
-      );
-      expect([...new Set(payloads.map(({ input }) => input.Key))]).toEqual(['box-abcde/payload.json']);
+      expect(payloadKeys(sent, 'PutObjectCommand')).toEqual([`${MICROVM_ID}/payload.json`]);
     });
 
     it('keeps its record by its VM', async () => {
@@ -372,6 +408,21 @@ describe('aws microvm compute from a prebuilt image', () => {
       );
     });
 
+    it("fails when its image isn't in its registry, pulling it once and making nothing", async () => {
+      const { compute, sent } = setup(await built());
+      const notFound = new AxiosError('not found', 'ERR_BAD_REQUEST', undefined, null, {
+        status: 404,
+      } as AxiosResponse);
+      const pullImage = jest
+        .spyOn(compute['environment'].images, 'pullImage')
+        .mockReturnValue(throwError(() => notFound));
+
+      await expect(compute.create(SPEC, new AbortController().signal)).rejects.toBe(notFound);
+
+      expect(pullImage).toHaveBeenCalledTimes(1);
+      expect(names(sent).filter((name) => /^(Create|Put|Run)/.test(name))).toEqual([]);
+    });
+
     it('ends a VM it started for a sandbox it could not keep a record of', async () => {
       const { compute, sent } = setup({
         ...(await built()),
@@ -385,6 +436,53 @@ describe('aws microvm compute from a prebuilt image', () => {
       await expect(compute.create(SPEC, new AbortController().signal)).rejects.toThrow('nope');
 
       expect(input(sent, 'TerminateMicrovmCommand')).toEqual({ microvmIdentifier: MICROVM_ID });
+    });
+  });
+
+  describe("from a microVM image's ARN", () => {
+    // Any prebuilt image: named as the CLI, the Action or Sandbox.build would.
+    const ARN = `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:sandbox-nix-arm64-2048-privileged`;
+    const fromArn: ComputeSpec = { ...SPEC, image: ARN, memory: 512, env: { ROWDY_ENTRYPOINT: '', TOKEN: 'secret' } };
+    const image: Record<string, Handler> = {
+      GetMicrovmImageCommand: () => ({ imageArn: ARN, state: 'CREATED', latestActiveImageVersion: '3.0' }),
+      GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL', resources: [{ minimumMemoryInMiB: 2048 }] }),
+    };
+
+    it('starts its newest active version, reading no registry and searching no tags', async () => {
+      const { compute, sent } = setup(image);
+
+      await compute.create(fromArn, new AbortController().signal);
+
+      expect(compute.sandboxId).toBe(MICROVM_ID);
+      expect(input(sent, 'RunMicrovmCommand')).toMatchObject({ imageIdentifier: ARN, imageVersion: '3.0' });
+      expect(compute['environment'].images.pullImage).not.toHaveBeenCalled();
+      expect(names(sent)).not.toContain('GetResourcesCommand');
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    });
+
+    it("keeps the image's memory as its own", async () => {
+      const { compute, sent } = setup(image);
+
+      await compute.create(fromArn, new AbortController().signal);
+
+      const record = sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.includes(MICROVM_ID))!.input;
+      expect(JSON.parse(record.Body as string)).toMatchObject({ imageArn: ARN, imageVersion: '3.0', memory: 2048 });
+      expect((await compute.metadata()).memory).toBe(2048);
+    });
+
+    it.each([
+      ['there is none', {}, 'There is no microVM image'],
+      [
+        'no version of it is active',
+        { GetMicrovmImageCommand: () => ({ imageArn: ARN, state: 'CREATE_FAILED' }) },
+        'has no active version to start: CREATE_FAILED',
+      ],
+    ])('rejects, building nothing, when %s', async (_when, handlers: Record<string, Handler>, message) => {
+      const { compute, sent } = setup(handlers);
+
+      await expect(compute.create(fromArn, new AbortController().signal)).rejects.toThrow(message);
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+      expect(names(sent)).not.toContain('RunMicrovmCommand');
     });
   });
 
@@ -483,10 +581,7 @@ describe('aws microvm compute from a prebuilt image', () => {
 
       await compute.create({ ...SPEC, env: { ROWDY_ENTRYPOINT: '', FOO: 'bar' } }, new AbortController().signal);
 
-      const payload = sent.find(
-        ({ name, input }) => name === 'PutObjectCommand' && `${input.Key}`.endsWith('/payload.json')
-      )!;
-      expect(JSON.parse(`${payload.input.Body}`).env).toEqual({ FOO: 'bar' });
+      expect(runHookPayload(sent).env).toEqual({ FOO: 'bar' });
     });
   });
 
@@ -600,19 +695,19 @@ describe('aws microvm compute from a prebuilt image', () => {
       await expect(lastValueFrom(compute['vm']())).rejects.toBeInstanceOf(SandboxError);
     });
 
-    it('deletes its VM and its record, never the prebuilt image', async () => {
+    it('deletes its VM and its secrets, then its record, never the prebuilt image', async () => {
       const { compute, sent } = setup(stored());
       await compute.lookup(MICROVM_ID, new AbortController().signal);
 
       await compute.delete();
 
       expect(input(sent, 'TerminateMicrovmCommand')).toEqual({ microvmIdentifier: MICROVM_ID });
-      expect(input(sent, 'DeleteObjectCommand')).toEqual({
-        Bucket: RECORD.bucket,
-        Key: `sandboxes/${MICROVM_ID}.json`,
-      });
+      expect(sent.filter(({ name }) => name === 'DeleteObjectCommand').map(({ input }) => input)).toEqual([
+        { Bucket: RECORD.bucket, Key: `${MICROVM_ID}/payload.json` },
+        { Bucket: RECORD.bucket, Key: `sandboxes/${MICROVM_ID}.json` },
+      ]);
       expect(names(sent)).not.toContain('DeleteMicrovmImageCommand');
-      expect(names(sent).indexOf('DeleteObjectCommand')).toBe(names(sent).length - 1);
+      expect(names(sent).pop()).toBe('DeleteObjectCommand');
     });
 
     describe('its command output, read from the VM', () => {
