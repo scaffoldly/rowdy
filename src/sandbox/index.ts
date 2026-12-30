@@ -141,6 +141,36 @@ export interface SandboxMetadata<R extends string = Runtime, T extends Date | st
   expiresAt?: T;
 }
 
+/** What `Sandbox.build` takes. */
+export interface SandboxBuildOptions extends RowdyOptions, AwsOptions {
+  /** The container image to copy. An image with no registry comes from `mirror.gcr.io`. */
+  image: string;
+  /**
+   * The first part of the microVM image's name, `{name}-{arch}-{memory}-privileged`. Defaults to the container image's
+   * repository's last part and its tag.
+   */
+  name?: string;
+  /** Memory in megabytes. Fixed when the image is built, so each size is an image of its own. Defaults to 512. */
+  memory?: (typeof SANDBOX_MEMORY)[number];
+  /** The platform to copy, from a multi-platform image. Defaults to `ROWDY_PLATFORM`, or else `linux/amd64`. */
+  platform?: 'linux/amd64' | 'linux/arm64';
+  /** Milliseconds between checks on the build. */
+  pollInterval?: number;
+  /** Stops waiting for the build. One AWS has started goes on. */
+  signal?: AbortSignal;
+}
+
+/** A microVM image, as `Sandbox.build` leaves it. */
+export interface SandboxImage {
+  /** `{name}-{arch}-{memory}-privileged`, the same across its versions. */
+  name: string;
+  arn: string;
+  /** The version built from the container image. */
+  version: string;
+  /** `reused` when a version built from the same container image was there already. */
+  status: 'built' | 'reused';
+}
+
 export interface SandboxListOptions<R extends string = Runtime> extends RowdyOptions {
   /** Only sandboxes on this runtime. Defaults to every one of rowdy's. */
   runtime?: R;
@@ -355,6 +385,12 @@ export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
   create<N extends string = keyof M & string, X extends object = M[keyof M]>(
     options?: ByName<M, SandboxOptions<N>> | WithRuntime<SandboxOptions<N>, N, X>
   ): SandboxPromise<N>;
+  /**
+   * Copies a container image into ECR as it is, and builds a microVM image from the copy: nothing is added to it, and
+   * its own ENTRYPOINT answers the microVM's lifecycle hooks. Resolves once the image is built, with no sandbox started.
+   * `create` starts from it when given the same image and memory, no `layersFrom`, and `ROWDY_ENTRYPOINT: ''` in `env`.
+   */
+  build(options: SandboxBuildOptions): Promise<SandboxImage>;
   /** Connects to a sandbox that is already running. */
   get<N extends string = keyof M & string, X extends object = M[keyof M]>(
     lookup: ByName<M, SandboxLookup<N>> | WithRuntime<SandboxLookup<N>, N, X>
@@ -374,6 +410,7 @@ export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
 
 export const Sandbox: SandboxFactory<Runtimes> = {
   create: (options) => SandboxImpl.create(options),
+  build: (options) => SandboxImpl.build(options),
   get: (lookup) => SandboxImpl.get(lookup),
   list: (options) => SandboxImpl.list(options),
   delete: (lookup) => SandboxImpl.delete(lookup),

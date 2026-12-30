@@ -13,6 +13,8 @@ import type {
   Runtimes,
   RowdyOptions,
   Sandbox,
+  SandboxBuildOptions,
+  SandboxImage,
   SandboxList,
   SandboxListOptions,
   SandboxLookup,
@@ -68,6 +70,7 @@ import { ATTR_CONTAINER_IMAGE_NAME, ATTR_FILE_PATH, ATTR_FILE_SIZE, ATTR_URL_FUL
 import { humanize } from '../../aws/errors';
 import { SandboxUrlImpl } from './url';
 import { LambdaRuntime } from '../../aws/lambda/compute';
+import { MicrovmImage } from '../../aws/microvm/index';
 import { MicrovmRuntime } from '../../aws/microvm/compute';
 import { EXEC_STREAM } from '../../proxy/frames';
 import {
@@ -82,7 +85,7 @@ import {
 import { SandboxPromiseImpl } from './create';
 import { Credentials } from '../../aws/credentials';
 import { DeleteRoleCommand, DeleteRolePolicyCommand, IAMClient, paginateListRoles } from '@aws-sdk/client-iam';
-import { isNotFound, ROWDY_PLATFORM, SANDBOX_ROLE_PATH } from '../../aws/shared';
+import { isNotFound, PLATFORMS, ROWDY_PLATFORM, SANDBOX_ROLE_PATH } from '../../aws/shared';
 
 // Kubernetes' alphabet for generated names: no vowels, so a name spells no words.
 const ALPHANUMS = 'bcdfghjklmnpqrstvwxz2456789';
@@ -92,6 +95,15 @@ export const computeHash = (template: string): string => {
   const hash = Buffer.from(template).reduce((sum, byte) => Math.imul(sum ^ byte, 16777619) >>> 0, 2166136261);
   return [...String(hash)].map((digit) => ALPHANUMS[digit.charCodeAt(0) % ALPHANUMS.length]).join('');
 };
+
+/** An AxiosError carries its request headers and sockets into a caller's logs: its method, URL and status alone. */
+const withoutRequest = (error: unknown): unknown =>
+  isAxiosError(error)
+    ? new Error(
+        // Without a response, what failed is in the message.
+        `${error.config?.method?.toUpperCase()} ${maskUrl(error.config?.url ?? '')}: ${error.response?.status ?? (error.message || error.code)}`
+      )
+    : error;
 
 const RUNTIMES: Record<Runtime, ISandboxRuntime<string, object>> = {
   'aws.lambda': new LambdaRuntime(),
@@ -254,17 +266,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
           ).pipe(switchMap(async (compute) => new SandboxImpl(runtime, prepared, compute, await compute.metadata())))
         );
       }).pipe(
-        // An AxiosError carries its request headers and sockets into a caller's logs.
-        catchError((error) =>
-          throwError(() =>
-            isAxiosError(error)
-              ? new Error(
-                  // Without a response, what failed is in the message.
-                  `${error.config?.method?.toUpperCase()} ${maskUrl(error.config?.url ?? '')}: ${error.response?.status ?? (error.message || error.code)}`
-                )
-              : error
-          )
-        ),
+        catchError((error) => throwError(() => withoutRequest(error))),
         // A failed step leaves the others in flight until the environment aborts.
         tap({ error: (error) => prepared.environment.abort.abort(error) })
       )
@@ -276,6 +278,53 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         throw humanize(error);
       })
     );
+  }
+
+  // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.
+  @Trace((options: SandboxBuildOptions) => ({
+    ...options,
+    loggerProvider: options.loggerProvider ?? (options.logLevel ? 'stderr' : undefined),
+  }))
+  @Attributes({
+    args: (options: SandboxBuildOptions) => ({
+      [ATTR_CONTAINER_IMAGE_NAME]: options.image,
+      'rowdy.sandbox.memory': options.memory ?? DEFAULTS.memory,
+    }),
+  })
+  static async build(options: SandboxBuildOptions): Promise<SandboxImage> {
+    const { image, name, memory = DEFAULTS.memory, platform = ROWDY_PLATFORM } = options;
+    const runtime = RUNTIMES['aws.microvm'];
+    runtime.assert({ memory });
+    if (!PLATFORMS.includes(platform)) {
+      throw new RangeError(`platform must be ${PLATFORMS.join(' or ')}, got ${platform}`);
+    }
+    const { environment } = SandboxImpl.prepare(runtime, options);
+    const { signal } = environment;
+    const microvmImage = new MicrovmImage(environment)
+      .withImage(image, [], [])
+      .withoutRowdyLayer()
+      .withPlatform(platform)
+      .withMemory(memory)
+      .withPrebuild(name);
+
+    await lastValueFrom(
+      microvmImage
+        .observe()
+        .pipe(
+          takeUntil(
+            iif(() => signal.aborted, of(signal), fromEvent(signal, 'abort')).pipe(
+              switchMap(() => throwError(() => signal.reason))
+            )
+          )
+        )
+    ).catch((error) => {
+      // A failed step leaves the others in flight until the environment aborts.
+      environment.abort.abort(error);
+      throw humanize(withoutRequest(error));
+    });
+
+    const { ImageArn: arn, ImageVersion: version, Built } = microvmImage.State;
+    return { name: arn!.split(':').pop()!, arn: arn!, version: version!, status: Built ? 'built' : 'reused' };
   }
 
   // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.

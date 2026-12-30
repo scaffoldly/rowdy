@@ -459,9 +459,50 @@ no VM is left running. A second Ctrl+C quits straight away, without waiting. A p
 This only applies during a command. Between commands, Ctrl+C ends the process and leaves the VM
 running until `timeout` suspends it, unless the program stops it.
 
+## `Sandbox.build`
+
+Copies a container image into ECR as it is, and builds a microVM image from the copy. No sandbox is
+started.
+
+```ts
+const image = await Sandbox.build({
+  image: 'ghcr.io/tunneld-it/sandbox:nix',
+  name: 'sandbox-nix',
+  memory: 1024,
+});
+// { name: 'sandbox-nix-amd64-1024-privileged', arn: 'arn:aws:lambda:…', version: '1.0', status: 'built' }
+```
+
+| Option         | Default                |                                                                                    |
+| -------------- | ---------------------- | ---------------------------------------------------------------------------------- |
+| `image`        |                        | The container image to copy. An image with no registry comes from `mirror.gcr.io`. |
+| `name`         | its repository and tag | The first part of the image's name, `{name}-{arch}-{memory}-privileged`.           |
+| `memory`       | 512                    | Fixed when the image is built, so each size is an image of its own.                |
+| `platform`     | `ROWDY_PLATFORM`       | `linux/amd64` or `linux/arm64`.                                                    |
+| `pollInterval` | 5000                   | Milliseconds between checks on the build. Each is a request to AWS.                |
+| `credentials`  | the AWS SDK's chain    | What its AWS clients act as. See [AWS credentials](../sdk.md#aws-credentials).     |
+| `signal`       |                        | Stops waiting for the build. One AWS has started goes on.                          |
+
+Nothing is added to the image, rowdy's layer included. Its own `ENTRYPOINT` runs as PID 1, and has to
+answer the microVM's lifecycle hooks on port 32768: the build fails if `ready` or `validate` isn't answered.
+
+It's a [prebuilt image](../runtime.md#prebuilt-microvm-images), named, versioned and tagged as one.
+Building the same image again resolves to the version there is, with `status: 'reused'`.
+
+`Sandbox.create` starts from it when given the same `image` and `memory`, no `layersFrom`, and an empty
+`ROWDY_ENTRYPOINT`. `runCommand`, `writeFiles` and the rest of what rowdy serves in a sandbox don't work in it.
+
+```ts
+const sandbox = await Sandbox.create({
+  image: 'ghcr.io/tunneld-it/sandbox:nix',
+  memory: 1024,
+  env: { ROWDY_ENTRYPOINT: '' },
+});
+```
+
 ## Prebuilt images
 
-On `aws.microvm`, `Sandbox.create` first looks for an image prebuilt by
+On `aws.microvm`, `Sandbox.create` first looks for an image prebuilt by [`Sandbox.build`](#sandboxbuild) or
 `rowdy create aws microvm --build` from exactly what the sandbox would build (see
 [the runtime docs](../runtime.md#prebuilt-microvm-images)). It reads only manifests to work out the
 image's name, then reads the image by that name. A match starts in seconds instead of building for about

@@ -72,7 +72,7 @@ import type { PullImageOptions, TPulledImage } from '../../api/types';
 import { Transfer } from '../../api/internal/transfer';
 import type { Logger } from '../../log';
 import type { SandboxEnvironment } from '../../sandbox/internal/environment';
-import { DEFAULTS } from '../../sandbox/internal/compute';
+import { DEFAULTS, SandboxError } from '../../sandbox/internal/compute';
 import { AwsResource, type AwsSteps } from '../resource';
 import { META_TAG, TAG_VALUE_REGEX } from '../tags';
 import {
@@ -238,6 +238,7 @@ export class MicrovmImage extends AwsResource {
   private Name = new BehaviorSubject<string>('sandbox');
   private Image = new BehaviorSubject<string>(DEFAULTS.image);
   private LayersFrom = new BehaviorSubject<string[]>([]);
+  private RowdyLayers = new BehaviorSubject<string[]>([ROWDY_LAYERS]);
   private Entrypoint = new BehaviorSubject<string[]>([...ROWDY_ENTRYPOINT]);
   private Timeout = new BehaviorSubject<number>(DEFAULTS.timeout);
   private Memory = new BehaviorSubject<number>(DEFAULTS.memory);
@@ -251,6 +252,7 @@ export class MicrovmImage extends AwsResource {
 
   // Resource Properties
   private ImageArn = new ReplaySubject<string | undefined>(1);
+  private ImageVersion = new ReplaySubject<string | undefined>(1);
   private LogGroupArn = new ReplaySubject<string | undefined>(1);
   private ImageUri = new ReplaySubject<string | undefined>(1);
   private Bucket = new ReplaySubject<string | undefined>(1);
@@ -267,6 +269,8 @@ export class MicrovmImage extends AwsResource {
 
   public readonly State: {
     ImageArn?: string;
+    /** The version `observe` built, or found built already. */
+    ImageVersion?: string;
     LogGroupArn?: string;
     ImageUri?: string;
     Bucket?: string;
@@ -284,6 +288,7 @@ export class MicrovmImage extends AwsResource {
     super();
     merge(
       this.ImageArn.pipe(map((v) => ['ImageArn', v] as const)),
+      this.ImageVersion.pipe(map((v) => ['ImageVersion', v] as const)),
       this.LogGroupArn.pipe(map((v) => ['LogGroupArn', v] as const)),
       this.ImageUri.pipe(map((v) => ['ImageUri', v] as const)),
       this.Bucket.pipe(map((v) => ['Bucket', v] as const)),
@@ -320,6 +325,15 @@ export class MicrovmImage extends AwsResource {
     this.Image.next(image);
     this.LayersFrom.next(layersFrom);
     this.Entrypoint.next(entrypoint);
+    return this;
+  }
+
+  /** Leaves rowdy's own layer out of its image, which only an image with its own ENTRYPOINT can do without. */
+  withoutRowdyLayer(): this {
+    if (this.Entrypoint.getValue().length) {
+      throw new SandboxError("An image with rowdy as its entrypoint needs rowdy's layer");
+    }
+    this.RowdyLayers.next([]);
     return this;
   }
 
@@ -425,7 +439,7 @@ export class MicrovmImage extends AwsResource {
             // Its image, copied into ECR with rowdy's layers and the ones it's given.
             defer(() =>
               this.environment.images.pullImage(this.Image.getValue(), {
-                layersFrom: [ROWDY_LAYERS, ...this.LayersFrom.getValue()],
+                layersFrom: [...this.RowdyLayers.getValue(), ...this.LayersFrom.getValue()],
                 platform: Platform,
               })
             ).pipe(
@@ -558,7 +572,8 @@ export class MicrovmImage extends AwsResource {
                 ),
               },
             })
-        )
+        ),
+        tap((imageVersion) => this.ImageVersion.next(imageVersion))
       )
     );
 
@@ -649,7 +664,7 @@ export class MicrovmImage extends AwsResource {
     return forkJoin({
       pulled: defer(() =>
         this.environment.images.pullImage(this.Image.getValue(), {
-          layersFrom: [ROWDY_LAYERS, ...this.LayersFrom.getValue()],
+          layersFrom: [...this.RowdyLayers.getValue(), ...this.LayersFrom.getValue()],
           platform: Platform,
           upload,
         })
@@ -709,10 +724,10 @@ export class MicrovmImage extends AwsResource {
           //   /rowdy/exec and /rowdy/files to the host's SDK, so its version has to be the one the SDK resolved. Its
           //   layer stays in the hash, and a rowdy release is a new version.
           //
-          // The layer still ships in the image either way, and every layer, rowdy's included, is still tagged
-          // (layer.N), outside the hash. entrypoint is itself in the spec, so a create and a Prebuild agree on which
-          // case applies. This changes every prebuilt image's hash: Prebuild's CLI (npm @beta) has to compute it the
-          // same way as the SDK that looks it up.
+          // The layer ships in the image either way, unless withoutRowdyLayer leaves it out, and every layer it has,
+          // rowdy's included, is still tagged (layer.N), outside the hash. entrypoint is itself in the spec, so a create
+          // and a Prebuild agree on which case applies. This changes every prebuilt image's hash: Prebuild's CLI (npm
+          // @beta) has to compute it the same way as the SDK that looks it up.
           layers: Layers.filter(({ from }) => entrypoint.length || from !== ROWDY_LAYERS).map(
             ({ from, digest }) => `${from}@${digest}`
           ),

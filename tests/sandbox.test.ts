@@ -2356,8 +2356,8 @@ describe('sandbox', () => {
     });
   });
 
-  it('exposes only create, get, list and delete', () => {
-    expect(Object.keys(Sandbox).sort()).toEqual(['create', 'delete', 'get', 'list']);
+  it('exposes only create, build, get, list and delete', () => {
+    expect(Object.keys(Sandbox).sort()).toEqual(['build', 'create', 'delete', 'get', 'list']);
   });
 
   it('exports its instrumentation as RowdyInstrumentation, the one a sandbox uses', () => {
