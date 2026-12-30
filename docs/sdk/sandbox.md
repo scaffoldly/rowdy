@@ -470,7 +470,7 @@ const image = await Sandbox.build({
   name: 'sandbox-nix',
   memory: 1024,
 });
-// { name: 'sandbox-nix-amd64-1024-privileged', arn: 'arn:aws:lambda:…', version: '1.0', status: 'built' }
+// { name: 'sandbox-nix-amd64-1024-privileged', arn: 'arn:aws:lambda:…', version: '1.0' }
 ```
 
 | Option         | Default                |                                                                                    |
@@ -487,7 +487,7 @@ Nothing is added to the image, rowdy's layer included. Its own `ENTRYPOINT` runs
 answer the microVM's lifecycle hooks on port 32768: the build fails if `ready` or `validate` isn't answered.
 
 It's a [prebuilt image](../runtime.md#prebuilt-microvm-images), named, versioned and tagged as one.
-Building the same image again resolves to the version there is, with `status: 'reused'`.
+Building the same image again builds nothing, and resolves to the version there is.
 
 `Sandbox.create` starts from it when given the same `image` and `memory`, no `layersFrom`, and an empty
 `ROWDY_ENTRYPOINT`. `runCommand`, `writeFiles` and the rest of what rowdy serves in a sandbox don't work in it.

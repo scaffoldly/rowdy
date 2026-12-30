@@ -84,7 +84,6 @@ describe('Sandbox.build', () => {
       name: 'machine-arm64-1024-privileged',
       arn: IMAGE_ARN,
       version: '1.0',
-      status: 'built',
     });
     expect(pullImage).toHaveBeenCalledTimes(1);
     expect(pullImage).toHaveBeenCalledWith(IMAGE, { layersFrom: [], platform: 'linux/arm64', upload: true });
@@ -139,7 +138,7 @@ describe('Sandbox.build', () => {
       }),
     });
 
-    expect(await Sandbox.build({ image: IMAGE })).toMatchObject({ version: '3.0', status: 'reused' });
+    expect(await Sandbox.build({ image: IMAGE })).toMatchObject({ version: '3.0' });
     expect(inputs('CreateMicrovmImageCommand')).toEqual([]);
     expect(inputs('UpdateMicrovmImageCommand')).toEqual([]);
   });

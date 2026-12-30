@@ -165,10 +165,8 @@ export interface SandboxImage {
   /** `{name}-{arch}-{memory}-privileged`, the same across its versions. */
   name: string;
   arn: string;
-  /** The version built from the container image. */
+  /** The version built from the container image, by this call or an earlier one. */
   version: string;
-  /** `reused` when a version built from the same container image was there already. */
-  status: 'built' | 'reused';
 }
 
 export interface SandboxListOptions<R extends string = Runtime> extends RowdyOptions {

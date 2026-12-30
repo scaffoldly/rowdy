@@ -323,8 +323,8 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
       throw humanize(withoutRequest(error));
     });
 
-    const { ImageArn: arn, ImageVersion: version, Built } = microvmImage.State;
-    return { name: arn!.split(':').pop()!, arn: arn!, version: version!, status: Built ? 'built' : 'reused' };
+    const { ImageArn: arn, ImageVersion: version } = microvmImage.State;
+    return { name: arn!.split(':').pop()!, arn: arn!, version: version! };
   }
 
   // A logLevel alone asks for rowdy's lines, on stderr, from this call's own span on.
