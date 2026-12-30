@@ -70,7 +70,7 @@ import {
   SandboxRuntime,
 } from '../../sandbox/internal/compute';
 import { META_TAG, TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
-import { isNotFound } from '../shared';
+import { isNotFound, PLATFORMS, ROWDY_PLATFORM } from '../shared';
 import { ownedBucket } from '../s3';
 import { AwsClientLog } from '../logger';
 import { CmdId, execOf, execOutput, execRead, framesOf } from '../exec';
@@ -271,6 +271,9 @@ export class MicrovmRuntime extends SandboxRuntime<'aws.microvm', AwsOptions> {
   }
 
   assert({ timeout, memory, env, meta }: Partial<Pick<ComputeSpec, 'timeout' | 'memory' | 'env' | 'meta'>>): void {
+    if (!PLATFORMS.includes(ROWDY_PLATFORM)) {
+      throw new RangeError(`ROWDY_PLATFORM must be ${PLATFORMS.join(' or ')}, got ${ROWDY_PLATFORM}`);
+    }
     if (timeout !== undefined && (!Number.isInteger(timeout / 1000) || timeout < 1000 || timeout > 28_800_000)) {
       throw new RangeError(`timeout must be whole seconds from 1000 to 28800000 ms, got ${timeout}`);
     }

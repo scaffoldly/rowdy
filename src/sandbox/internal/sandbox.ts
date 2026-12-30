@@ -82,7 +82,7 @@ import {
 import { SandboxPromiseImpl } from './create';
 import { Credentials } from '../../aws/credentials';
 import { DeleteRoleCommand, DeleteRolePolicyCommand, IAMClient, paginateListRoles } from '@aws-sdk/client-iam';
-import { isNotFound, SANDBOX_ROLE_PATH } from '../../aws/shared';
+import { isNotFound, ROWDY_PLATFORM, SANDBOX_ROLE_PATH } from '../../aws/shared';
 
 // Kubernetes' alphabet for generated names: no vowels, so a name spells no words.
 const ALPHANUMS = 'bcdfghjklmnpqrstvwxz2456789';
@@ -212,7 +212,9 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
 
         runtime.assert({ timeout, memory, env, meta });
 
-        // The same options reuse a function, and different ones share no env or config. No meta or layers hash as before.
+        // The same options reuse a function, and different ones share no env or config. No meta, layers or platform hash
+        // as before.
+        const isOtherPlatform = runtime.runtime === 'aws.microvm' && ROWDY_PLATFORM !== 'linux/amd64';
         const suffix = computeHash(
           JSON.stringify({
             runtime: runtime.runtime,
@@ -222,6 +224,7 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
             env: Object.entries(env).sort(),
             ...(Object.keys(meta).length ? { meta: Object.entries(meta).sort() } : {}),
             ...(layersFrom.length ? { layersFrom } : {}),
+            ...(isOtherPlatform ? { platform: ROWDY_PLATFORM } : {}),
           })
         );
 

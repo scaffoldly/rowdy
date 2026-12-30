@@ -10,6 +10,7 @@ import { EXEC_STREAM, execFrame } from '../../../src/proxy/shell';
 import { EXEC_ID_HEADER, EXEC_PATH, FILES_PATH, HOOKS_PORT } from '../../../src/aws/microvm';
 import { ComputeSpec, SandboxError } from '../../../src/sandbox/internal/compute';
 import { CmdId } from '../../../src/aws/exec';
+import * as shared from '../../../src/aws/shared';
 import { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 
 const IMAGE_URI = '123456789012.dkr.ecr.us-east-1.amazonaws.com/scaffoldly/sandbox@sha256:abc';
@@ -249,6 +250,25 @@ describe('aws microvm compute', () => {
       expect(compute['environment'].images.pullImage).toHaveBeenCalledWith(SPEC.image, {
         layersFrom: ['ghcr.io/scaffoldly/rowdy:beta'],
         platform: 'linux/amd64',
+      });
+    });
+
+    it('copies and builds for ROWDY_PLATFORM', async () => {
+      jest.replaceProperty(shared, 'ROWDY_PLATFORM', 'linux/arm64');
+      const { compute, sent } = setup({
+        ListManagedMicrovmImageVersionsCommand: () => ({
+          items: [{ ...AVAILABLE, supportedCpuConfigurations: [{ architecture: 'ARM_64' }] }],
+        }),
+      });
+
+      await create(compute);
+
+      expect(compute['environment'].images.pullImage).toHaveBeenCalledWith(
+        SPEC.image,
+        expect.objectContaining({ platform: 'linux/arm64' })
+      );
+      expect(input(sent, 'CreateMicrovmImageCommand')).toMatchObject({
+        cpuConfigurations: [{ architecture: 'ARM_64' }],
       });
     });
 

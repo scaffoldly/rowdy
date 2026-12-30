@@ -46,7 +46,12 @@ Then it suspends: it isn't billed for compute, only for its snapshot, and it sti
 account's microVM memory quota. The next request resumes it, with its memory and files as they were. AWS
 ends every microVM 8 hours after it started, running or suspended, and that isn't adjustable. A command
 that prints nothing for `timeout` is suspended with the VM, and its output stops until something resumes
-it. Call `stop()` in a `finally`, as above, to end it sooner. MicroVMs run on x86_64 only.
+it. Call `stop()` in a `finally`, as above, to end it sooner. MicroVMs run on
+x86_64, unless `ROWDY_PLATFORM` says otherwise.
+
+`ROWDY_PLATFORM`, in the environment of the process that calls `Sandbox.create`, is the platform an
+`aws.microvm` sandbox's image is copied and built for: `linux/amd64` (the default) or `linux/arm64`, which
+builds for `ARM_64`. It's read as the process starts. A sandbox of another platform is another sandbox.
 
 ## `Sandbox.create`
 
@@ -464,7 +469,7 @@ two minutes. With no match, it builds as before.
 
 A match needs everything that goes into the image to be the same:
 
-- the image and its platform digest
+- the image, its platform (`ROWDY_PLATFORM`) and its platform digest
 - every `layersFrom`, and rowdy's own layer, by digest
 - `memory`
 - `env`

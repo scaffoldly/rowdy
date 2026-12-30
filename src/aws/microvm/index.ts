@@ -83,6 +83,7 @@ import {
   PROPAGATION,
   roleName,
   ROWDY_ENTRYPOINT,
+  ROWDY_PLATFORM,
   SANDBOX_ROLE_PATH,
 } from '../shared';
 import { ownedBucket } from '../s3';
@@ -243,7 +244,7 @@ export class MicrovmImage extends AwsResource {
   private Environment = new BehaviorSubject<Record<string, string>>({});
   private Meta = new BehaviorSubject<Record<string, string>>({});
   private Wait = new BehaviorSubject<boolean>(true);
-  private Platform = new BehaviorSubject<NonNullable<PullImageOptions['platform']>>('linux/amd64');
+  private Platform = new BehaviorSubject<NonNullable<PullImageOptions['platform']>>(ROWDY_PLATFORM);
   private Prebuild = new BehaviorSubject<boolean>(false);
   private PrebuildName = new BehaviorSubject<string | undefined>(undefined);
   private BuiltFrom = new BehaviorSubject<string | undefined>(undefined);
