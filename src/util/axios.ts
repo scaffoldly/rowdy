@@ -177,8 +177,8 @@ export const RowdyHttp = {
         const verb = ['get', 'head'].includes(config.method ?? 'get') ? 'pulling' : 'pushing';
         log?.info(`Rate limited by ${host} ${verb} ${slug}, trying again in ${ms(wait, { long: true })}`);
       }
-      // A request aborted while it waits is cancelled then, as axios would cancel one in flight. Unref'd, so a wait
-      // doesn't hold the process open once its request is given up on.
+      // A request aborted while it waits is cancelled then, as axios would cancel one in flight. Never unref'd: a process
+      // with nothing else to do would exit before what awaits the request settles.
       await new Promise<void>((resolve, reject) => {
         const { signal } = config;
         const cancel = () => {
@@ -189,7 +189,6 @@ export const RowdyHttp = {
           signal?.removeEventListener?.('abort', cancel);
           resolve();
         }, wait);
-        timer.unref?.();
         if (signal?.aborted) return cancel();
         signal?.addEventListener?.('abort', cancel);
       });

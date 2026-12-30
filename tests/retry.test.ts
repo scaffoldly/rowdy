@@ -112,6 +112,19 @@ describe.each([
     expect(seen).toHaveLength(1);
   });
 
+  it('keeps the process alive while it waits, so what awaits it always settles', async () => {
+    const setTimer = jest.spyOn(global, 'setTimeout');
+    const { http } = instance(503, 200);
+
+    const response = http.get('https://registry.example/v2/');
+    while (!setTimer.mock.results.length) await new Promise((resolve) => setImmediate(resolve));
+    const waits = setTimer.mock.results.map(({ value }) => (value as NodeJS.Timeout).hasRef());
+    setTimer.mockRestore();
+    await response;
+
+    expect(waits).toEqual([true]);
+  });
+
   it('stops waiting when its request is aborted', async () => {
     const { http, seen } = instance({ status: 429, headers: { 'retry-after': '3600' } }, 200);
     const controller = new AbortController();

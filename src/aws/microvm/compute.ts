@@ -1,3 +1,4 @@
+import { isAxiosError } from 'axios';
 import {
   CreateMicrovmAuthTokenCommand,
   GetMicrovmCommand,
@@ -413,8 +414,10 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
           defaultIfEmpty(undefined)
         )
       ),
-      // None, or a lookup that fails for any reason, builds as it would without one.
+      // None, or a lookup that fails, builds as it would without one: except an image its registry hasn't, which a build
+      // would only ask for again, retries and all.
       catchError((error) => {
+        if (isAxiosError(error) && error.response?.status === 404) return throwError(() => error);
         if (!isNotFound(error)) this.log.debug('Prebuilt Image Lookup Failed', { error });
         return of(undefined);
       })

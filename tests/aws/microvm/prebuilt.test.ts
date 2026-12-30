@@ -1,4 +1,5 @@
-import { firstValueFrom, lastValueFrom, of } from 'rxjs';
+import { AxiosError, type AxiosResponse } from 'axios';
+import { firstValueFrom, lastValueFrom, of, throwError } from 'rxjs';
 import { Logger } from '../../../src';
 import { SandboxEnvironment } from '../../../src/sandbox/internal/environment';
 import {
@@ -405,6 +406,21 @@ describe('aws microvm compute from a prebuilt image', () => {
       expect(input(sent, 'RunMicrovmCommand').imageIdentifier).toBe(
         `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:box-abcde`
       );
+    });
+
+    it("fails when its image isn't in its registry, pulling it once and making nothing", async () => {
+      const { compute, sent } = setup(await built());
+      const notFound = new AxiosError('not found', 'ERR_BAD_REQUEST', undefined, null, {
+        status: 404,
+      } as AxiosResponse);
+      const pullImage = jest
+        .spyOn(compute['environment'].images, 'pullImage')
+        .mockReturnValue(throwError(() => notFound));
+
+      await expect(compute.create(SPEC, new AbortController().signal)).rejects.toBe(notFound);
+
+      expect(pullImage).toHaveBeenCalledTimes(1);
+      expect(names(sent).filter((name) => /^(Create|Put|Run)/.test(name))).toEqual([]);
     });
 
     it('ends a VM it started for a sandbox it could not keep a record of', async () => {
