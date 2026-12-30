@@ -18,6 +18,10 @@ export const PLATFORMS: readonly Platform[] = ['linux/amd64', 'linux/arm64'];
 // DEVNOTE: A microVM's alone: a function is always linux/amd64. MicrovmRuntime.assert refuses any other value.
 export const ROWDY_PLATFORM = (process.env.ROWDY_PLATFORM || 'linux/amd64') as Platform;
 
+/** Whether `image` is a microVM image's ARN, which no container image's reference can be. */
+export const isMicrovmImageArn = (image: string): boolean =>
+  /^arn:[\w-]+:lambda:[\w-]+:\d{12}:microvm-image:[\w-]+$/.test(image);
+
 // DEVNOTE: IAM role names and Lambda function names are limited to 64 characters. A longer value
 // keeps its head and suffix, with a hash of the full value so distinct names stay distinct.
 export const fit = (value: string, suffix = '', max = 64): string => {

@@ -70,7 +70,7 @@ import {
   SandboxRuntime,
 } from '../../sandbox/internal/compute';
 import { META_TAG, TAG_KEY_REGEX, TAG_VALUE_REGEX } from '../tags';
-import { isNotFound, PLATFORMS, ROWDY_PLATFORM } from '../shared';
+import { isMicrovmImageArn, isNotFound, PLATFORMS, ROWDY_PLATFORM } from '../shared';
 import { ownedBucket } from '../s3';
 import { AwsClientLog } from '../logger';
 import { CmdId, execOf, execOutput, execRead, framesOf } from '../exec';
@@ -390,7 +390,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
             from(paginateListMicrovmImageVersions({ client: this.microvms }, { imageIdentifier: imageArn })).pipe(
               concatMap(({ items = [] }) => items),
               filter((version) => version.description === description && version.state === 'SUCCESSFUL'),
-              map(({ imageVersion }) => ({ imageArn, imageVersion: imageVersion! }))
+              map(({ imageVersion }) => ({ imageArn, imageVersion: imageVersion!, imageMemory: memory }))
             )
           ),
           take(1),
@@ -404,7 +404,8 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
       })
     );
 
-    const created$ = prebuilt$.pipe(
+    // A microVM image by its ARN is the one that runs, or an error: nothing is looked for or built in its place.
+    const created$ = (isMicrovmImageArn(image) ? this.activeVersion(image) : prebuilt$).pipe(
       switchMap((found) => {
         if (!found) {
           // Built and waited for, it runs as one from a prebuilt image does; not waited for, its first command starts it.
@@ -417,7 +418,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
           );
         }
 
-        const { imageArn, imageVersion } = found;
+        const { imageArn, imageVersion, imageMemory } = found;
         let started: string | undefined;
         this.log.info('Starting From A Prebuilt Image');
 
@@ -452,7 +453,7 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
                   name,
                   meta,
                   timeout,
-                  memory,
+                  memory: imageMemory,
                   imageArn,
                   imageVersion,
                   bucket,
@@ -498,6 +499,29 @@ export class MicrovmCompute extends SandboxCompute<'aws.microvm', MicrovmRuntime
         ),
         created$
       )
+    );
+  }
+
+  /** A microVM image's newest active version, and its memory, in MB. */
+  private activeVersion(
+    imageArn: string
+  ): Observable<{ imageArn: string; imageVersion: string; imageMemory?: number } | undefined> {
+    return defer(() => this.microvms.send(new GetMicrovmImageCommand({ imageIdentifier: imageArn }))).pipe(
+      catchError((error) =>
+        throwError(() => (isNotFound(error) ? new SandboxError(`There is no microVM image ${imageArn}`) : error))
+      ),
+      switchMap(({ latestActiveImageVersion: imageVersion, state }) => {
+        if (!imageVersion) throw new SandboxError(`${imageArn} has no active version to start: ${state}`);
+        return defer(() =>
+          this.microvms.send(new GetMicrovmImageVersionCommand({ imageIdentifier: imageArn, imageVersion }))
+        ).pipe(
+          map(({ resources }) => ({
+            imageArn,
+            imageVersion,
+            imageMemory: resources?.[0]?.minimumMemoryInMiB,
+          }))
+        );
+      })
     );
   }
 

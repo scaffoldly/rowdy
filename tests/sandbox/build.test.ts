@@ -6,6 +6,7 @@ import { STSClient } from '@aws-sdk/client-sts';
 import { strFromU8, unzipSync } from 'fflate';
 import { of } from 'rxjs';
 import { ImageApi } from '../../src/api/image';
+import { MicrovmRuntime } from '../../src/aws/microvm/compute';
 import { Sandbox } from '../../src/sandbox';
 
 type AwsClient = { config: { credentials: () => Promise<{ accessKeyId: string }> } };
@@ -182,5 +183,27 @@ describe('Sandbox.build', () => {
     await expect(Sandbox.build({ image: IMAGE, signal: abort.signal, pollInterval: 1 })).rejects.toThrow(
       'no longer needed'
     );
+  });
+});
+
+describe("Sandbox.create from a microVM image's ARN", () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    [{ memory: 1024 as const }, 'memory'],
+    [{ layersFrom: ['ghcr.io/example/layer:latest'] }, 'layersFrom'],
+    [{ runtime: 'aws.lambda' as const }, 'aws.lambda'],
+  ])('refuses %j, which its image has set already', async (options, message) => {
+    const create = jest.spyOn(MicrovmRuntime.prototype, 'create');
+
+    await expect(Sandbox.create({ image: IMAGE_ARN, ...options })).rejects.toThrow(message);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('hands its runtime the ARN as its image', async () => {
+    const create = jest.spyOn(MicrovmRuntime.prototype, 'create').mockRejectedValue(new Error('not made'));
+
+    await expect(Sandbox.create({ image: IMAGE_ARN })).rejects.toThrow('not made');
+    expect(create.mock.calls[0]![0]).toMatchObject({ image: IMAGE_ARN });
   });
 });

@@ -388,6 +388,53 @@ describe('aws microvm compute from a prebuilt image', () => {
     });
   });
 
+  describe("from a microVM image's ARN", () => {
+    // Any prebuilt image: named as the CLI, the Action or Sandbox.build would.
+    const ARN = `arn:aws:lambda:us-east-1:${ACCOUNT}:microvm-image:sandbox-nix-arm64-2048-privileged`;
+    const fromArn: ComputeSpec = { ...SPEC, image: ARN, memory: 512, env: { ROWDY_ENTRYPOINT: '', TOKEN: 'secret' } };
+    const image: Record<string, Handler> = {
+      GetMicrovmImageCommand: () => ({ imageArn: ARN, state: 'CREATED', latestActiveImageVersion: '3.0' }),
+      GetMicrovmImageVersionCommand: () => ({ state: 'SUCCESSFUL', resources: [{ minimumMemoryInMiB: 2048 }] }),
+    };
+
+    it('starts its newest active version, reading no registry and searching no tags', async () => {
+      const { compute, sent } = setup(image);
+
+      await compute.create(fromArn, new AbortController().signal);
+
+      expect(compute.sandboxId).toBe(MICROVM_ID);
+      expect(input(sent, 'RunMicrovmCommand')).toMatchObject({ imageIdentifier: ARN, imageVersion: '3.0' });
+      expect(compute['environment'].images.pullImage).not.toHaveBeenCalled();
+      expect(names(sent)).not.toContain('GetResourcesCommand');
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+    });
+
+    it("keeps the image's memory as its own", async () => {
+      const { compute, sent } = setup(image);
+
+      await compute.create(fromArn, new AbortController().signal);
+
+      const record = sent.find((s) => s.name === 'PutObjectCommand' && `${s.input.Key}`.includes(MICROVM_ID))!.input;
+      expect(JSON.parse(record.Body as string)).toMatchObject({ imageArn: ARN, imageVersion: '3.0', memory: 2048 });
+      expect((await compute.metadata()).memory).toBe(2048);
+    });
+
+    it.each([
+      ['there is none', {}, 'There is no microVM image'],
+      [
+        'no version of it is active',
+        { GetMicrovmImageCommand: () => ({ imageArn: ARN, state: 'CREATE_FAILED' }) },
+        'has no active version to start: CREATE_FAILED',
+      ],
+    ])('rejects, building nothing, when %s', async (_when, handlers: Record<string, Handler>, message) => {
+      const { compute, sent } = setup(handlers);
+
+      await expect(compute.create(fromArn, new AbortController().signal)).rejects.toThrow(message);
+      expect(names(sent)).not.toContain('CreateMicrovmImageCommand');
+      expect(names(sent)).not.toContain('RunMicrovmCommand');
+    });
+  });
+
   describe("with ROWDY_ENTRYPOINT in its env, its image's", () => {
     // What a build of its own needs, past a prebuilt image's lookup.
     const building = (): Record<string, Handler> => {

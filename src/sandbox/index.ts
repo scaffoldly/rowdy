@@ -24,7 +24,11 @@ export interface SandboxOptions<R extends string = Runtime> extends RowdyOptions
    * as `WithRuntime` types it.
    */
   runtime?: R;
-  /** The container image to run. Defaults to `scaffoldly/sandbox`. */
+  /**
+   * The container image to run. Defaults to `scaffoldly/sandbox`. On `aws.microvm`, also a microVM image's ARN, as
+   * `Sandbox.build` gives: its newest active version is started as it is, with nothing built. Its memory, layers and
+   * entrypoint are its own, so `memory` and `layersFrom` are refused with it, and `ROWDY_ENTRYPOINT` does nothing.
+   */
   image?: string;
   /**
    * Part of the sandbox's name, `sandbox-{name}-{suffix}`: other characters than letters, digits and `-` become `-`, a
@@ -164,6 +168,7 @@ export interface SandboxBuildOptions extends RowdyOptions, AwsOptions {
 export interface SandboxImage {
   /** `{name}-{arch}-{memory}-privileged`, the same across its versions. */
   name: string;
+  /** What `create` takes as its `image`. */
   arn: string;
   /** The version built from the container image, by this call or an earlier one. */
   version: string;
@@ -383,12 +388,6 @@ export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
   create<N extends string = keyof M & string, X extends object = M[keyof M]>(
     options?: ByName<M, SandboxOptions<N>> | WithRuntime<SandboxOptions<N>, N, X>
   ): SandboxPromise<N>;
-  /**
-   * Copies a container image into ECR as it is, and builds a microVM image from the copy: nothing is added to it, and
-   * its own ENTRYPOINT answers the microVM's lifecycle hooks. Resolves once the image is built, with no sandbox started.
-   * `create` starts from it when given the same image and memory, no `layersFrom`, and `ROWDY_ENTRYPOINT: ''` in `env`.
-   */
-  build(options: SandboxBuildOptions): Promise<SandboxImage>;
   /** Connects to a sandbox that is already running. */
   get<N extends string = keyof M & string, X extends object = M[keyof M]>(
     lookup: ByName<M, SandboxLookup<N>> | WithRuntime<SandboxLookup<N>, N, X>
@@ -406,7 +405,17 @@ export interface SandboxFactory<M extends Record<string, object> = Runtimes> {
   ): Promise<Sandbox<N> | undefined>;
 }
 
-export const Sandbox: SandboxFactory<Runtimes> = {
+/** What rowdy's `Sandbox` has besides a `SandboxFactory`'s. */
+export interface SandboxImageBuilder {
+  /**
+   * Copies a container image into ECR as it is, and builds a microVM image from the copy: nothing is added to it, and
+   * its own ENTRYPOINT answers the microVM's lifecycle hooks. Resolves once the image is built, with no sandbox started.
+   * `create` starts a sandbox from it when given its `arn` as `image`.
+   */
+  build(options: SandboxBuildOptions): Promise<SandboxImage>;
+}
+
+export const Sandbox: SandboxFactory<Runtimes> & SandboxImageBuilder = {
   create: (options) => SandboxImpl.create(options),
   build: (options) => SandboxImpl.build(options),
   get: (lookup) => SandboxImpl.get(lookup),

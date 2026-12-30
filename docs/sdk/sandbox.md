@@ -68,21 +68,21 @@ const sandbox = await Sandbox.create({
 });
 ```
 
-| Option         | Default              |                                                                                                           |
-| -------------- | -------------------- | --------------------------------------------------------------------------------------------------------- |
-| `runtime`      | `aws.microvm`        | See [Runtime](#runtime).                                                                                  |
-| `image`        | `scaffoldly/sandbox` | The container image. An image with no registry comes from `mirror.gcr.io`.                                |
-| `name`         |                      | Part of the sandbox's name, `sandbox-{name}-{suffix}`. See [`Sandbox.get`](#sandboxget).                  |
-| `timeout`      | 15 minutes           | See [Runtime](#runtime).                                                                                  |
-| `memory`       | 512                  | See [Runtime](#runtime).                                                                                  |
-| `env`          |                      | Environment variables for every command.                                                                  |
-| `meta`         |                      | Kept with the sandbox, for `list` and `get` to match. See [Meta](#meta).                                  |
-| `layersFrom`   |                      | Images whose layer goes into the sandbox's image. See [Layers](#layers).                                  |
-| `logLevel`     | `info`               | See [Logging](../sdk.md#logging).                                                                         |
-| `pollInterval` | 5000, 250 to stop    | Milliseconds between checks on a microVM sandbox as it builds, starts or stops. Each is a request to AWS. |
-| `credentials`  | the AWS SDK's chain  | What its AWS clients act as. See [AWS credentials](../sdk.md#aws-credentials).                            |
-| `signal`       |                      | See [Aborting](#aborting).                                                                                |
-| `wait`         | `true`               | Whether `create` waits for the build. See below.                                                          |
+| Option         | Default              |                                                                                                                  |
+| -------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `runtime`      | `aws.microvm`        | See [Runtime](#runtime).                                                                                         |
+| `image`        | `scaffoldly/sandbox` | The container image, or a [microVM image's ARN](#sandboxbuild). One with no registry comes from `mirror.gcr.io`. |
+| `name`         |                      | Part of the sandbox's name, `sandbox-{name}-{suffix}`. See [`Sandbox.get`](#sandboxget).                         |
+| `timeout`      | 15 minutes           | See [Runtime](#runtime).                                                                                         |
+| `memory`       | 512                  | See [Runtime](#runtime).                                                                                         |
+| `env`          |                      | Environment variables for every command.                                                                         |
+| `meta`         |                      | Kept with the sandbox, for `list` and `get` to match. See [Meta](#meta).                                         |
+| `layersFrom`   |                      | Images whose layer goes into the sandbox's image. See [Layers](#layers).                                         |
+| `logLevel`     | `info`               | See [Logging](../sdk.md#logging).                                                                                |
+| `pollInterval` | 5000, 250 to stop    | Milliseconds between checks on a microVM sandbox as it builds, starts or stops. Each is a request to AWS.        |
+| `credentials`  | the AWS SDK's chain  | What its AWS clients act as. See [AWS credentials](../sdk.md#aws-credentials).                                   |
+| `signal`       |                      | See [Aborting](#aborting).                                                                                       |
+| `wait`         | `true`               | Whether `create` waits for the build. See below.                                                                 |
 
 A private image is read with the credentials `docker login` saved for its registry.
 
@@ -489,16 +489,21 @@ answer the microVM's lifecycle hooks on port 32768: the build fails if `ready` o
 It's a [prebuilt image](../runtime.md#prebuilt-microvm-images), named, versioned and tagged as one.
 Building the same image again builds nothing, and resolves to the version there is.
 
-`Sandbox.create` starts from it when given the same `image` and `memory`, no `layersFrom`, and an empty
-`ROWDY_ENTRYPOINT`. `runCommand`, `writeFiles` and the rest of what rowdy serves in a sandbox don't work in it.
+Give `Sandbox.create` its `arn` as the `image` to start a sandbox from it:
 
 ```ts
-const sandbox = await Sandbox.create({
-  image: 'ghcr.io/tunneld-it/sandbox:nix',
-  memory: 1024,
-  env: { ROWDY_ENTRYPOINT: '' },
-});
+const sandbox = await Sandbox.create({ image: image.arn });
 ```
+
+That starts the image's newest active version, and never builds: with no such image, or no active version, it
+rejects. Any microVM image whose entrypoint answers the hooks works, the CLI's and the Action's among them. The
+image's memory, layers and entrypoint are its own, so `memory` and `layersFrom` are refused with an ARN, and
+`ROWDY_ENTRYPOINT` does nothing. The sandbox is one [from a prebuilt image](#prebuilt-images). `runCommand`,
+`writeFiles` and the rest of what rowdy serves in a sandbox don't work in one from `Sandbox.build`, which has no
+rowdy in it.
+
+`create` also finds it when given the container image it was built from, as for any
+[prebuilt image](#prebuilt-images), with the same `memory`, no `layersFrom` and an empty `ROWDY_ENTRYPOINT`.
 
 ## Prebuilt images
 

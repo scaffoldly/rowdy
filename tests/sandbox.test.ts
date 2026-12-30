@@ -110,6 +110,9 @@ const _custom = async (
     runtime: firecracker,
   });
   const _rowdy: SandboxFactory = Sandbox;
+  // A factory needs no `build`, which is rowdy's alone.
+  const { create, get, list, delete: remove } = Sandbox;
+  const _factory: SandboxFactory = { create, get, list, delete: remove };
   const _default: 'aws.lambda' | 'aws.microvm' = (await Sandbox.create()).runtime;
 };
 

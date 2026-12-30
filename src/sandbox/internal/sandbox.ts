@@ -85,7 +85,7 @@ import {
 import { SandboxPromiseImpl } from './create';
 import { Credentials } from '../../aws/credentials';
 import { DeleteRoleCommand, DeleteRolePolicyCommand, IAMClient, paginateListRoles } from '@aws-sdk/client-iam';
-import { isNotFound, PLATFORMS, ROWDY_PLATFORM, SANDBOX_ROLE_PATH } from '../../aws/shared';
+import { isMicrovmImageArn, isNotFound, PLATFORMS, ROWDY_PLATFORM, SANDBOX_ROLE_PATH } from '../../aws/shared';
 
 // Kubernetes' alphabet for generated names: no vowels, so a name spells no words.
 const ALPHANUMS = 'bcdfghjklmnpqrstvwxz2456789';
@@ -223,6 +223,17 @@ export class SandboxImpl<R extends string = string> implements Sandbox<R> {
         const layersFrom = options?.layersFrom ?? [];
 
         runtime.assert({ timeout, memory, env, meta });
+
+        if (isMicrovmImageArn(image)) {
+          if (runtime.runtime === 'aws.lambda')
+            throw new SandboxError(`aws.lambda can't run a microVM image: ${image}`);
+          const fixed = (['memory', 'layersFrom'] as const).filter((option) => options?.[option] !== undefined);
+          if (fixed.length) {
+            throw new SandboxError(
+              `A microVM image has its own ${fixed.join(' and ')}: leave out ${fixed.join(' and ')}`
+            );
+          }
+        }
 
         // The same options reuse a function, and different ones share no env or config. No meta, layers or platform hash
         // as before.
